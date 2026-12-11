@@ -299,6 +299,4 @@ jobs:
         if: steps.version.outputs.published == 'false'
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-        # No --locked: this repo does not commit Cargo.lock (.gitignore), so
-        # cargo publish resolves dependencies itself.
-        run: cargo publish
+        run: cargo publish --locked
