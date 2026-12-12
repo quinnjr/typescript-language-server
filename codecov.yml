@@ -1,0 +1,13 @@
+# Coverage is measured with cargo-llvm-cov on the latest stable toolchain, so
+# the counted lines shift slightly between rustc/LLVM releases even when the
+# source is unchanged. Allow that drift instead of failing every PR whose base
+# was measured with an older toolchain; patch coverage stays strict.
+coverage:
+  status:
+    project:
+      default:
+        target: auto
+        threshold: 1%
+    patch:
+      default:
+        target: auto
