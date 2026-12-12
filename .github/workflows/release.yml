@@ -10,6 +10,8 @@ on:
         description: 'Version to release (e.g., 0.1.0)'
         required: true
 
+permissions: {}
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -17,6 +19,8 @@ jobs:
   build:
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -46,29 +50,23 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
 
       - name: Install cross-compilation tools
         if: matrix.cross
-        uses: taiki-e/setup-cross-toolchain-action@v1
+        uses: taiki-e/setup-cross-toolchain-action@badc3f6f9c8610857f621ec458a1507c54bf4484 # v1.44.1
         with:
           target: ${{ matrix.target }}
 
-      - name: Cache cargo registry
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-${{ matrix.target }}-cargo-release-${{ hashFiles('**/Cargo.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ matrix.target }}-cargo-release-
+      # No build cache on purpose: this workflow builds release artifacts, and
+      # a restored target/ from another run must not influence them.
 
       - name: Build release binary
         run: cargo build --release --target ${{ matrix.target }}
@@ -88,7 +86,7 @@ jobs:
           Copy-Item "target/${{ matrix.target }}/release/typescript-language-server.exe" "dist/typescript-language-server-${{ matrix.name }}.exe"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: typescript-language-server-${{ matrix.name }}
           path: dist/typescript-language-server-${{ matrix.name }}${{ matrix.ext }}
@@ -103,10 +101,12 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
 
@@ -136,20 +136,22 @@ jobs:
       - name: Generate checksums
         run: |
           cd release
-          sha256sum * > checksums.txt
+          sha256sum -- * > checksums.txt
           cat checksums.txt
 
       - name: Get version
         id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "version=${{ github.event.inputs.version }}" >> $GITHUB_OUTPUT
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "version=$INPUT_VERSION" >> "$GITHUB_OUTPUT"
           else
-            echo "version=${GITHUB_REF#refs/tags/v}" >> $GITHUB_OUTPUT
+            echo "version=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: v${{ steps.version.outputs.version }}
           name: Release v${{ steps.version.outputs.version }}
@@ -166,29 +168,37 @@ jobs:
     needs: release
     runs-on: ubuntu-latest
     if: ${{ !contains(github.ref, '-') }}  # Skip for pre-releases
+    permissions:
+      contents: read
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
+          # No dependency cache in a release workflow (cache poisoning).
+          package-manager-cache: false
           node-version: '20'
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v6
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 9
 
       - name: Get version
         id: version
-        run: echo "version=${GITHUB_REF#refs/tags/v}" >> $GITHUB_OUTPUT
+        run: echo "version=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
 
       - name: Update extension version
         working-directory: editors/vscode
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          npm version ${{ steps.version.outputs.version }} --no-git-tag-version
+          npm version "$VERSION" --no-git-tag-version
 
       - name: Install dependencies
         working-directory: editors/vscode
@@ -203,7 +213,7 @@ jobs:
         run: pnpm exec vsce package --no-dependencies
 
       - name: Upload extension artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vscode-extension
           path: editors/vscode/*.vsix
@@ -215,3 +225,78 @@ jobs:
       #   env:
       #     VSCE_PAT: ${{ secrets.VSCE_PAT }}
 
+  # Publishes to crates.io with Trusted Publishing (OIDC). No registry token
+  # is stored anywhere: the job asks GitHub for an OIDC token, and crates.io
+  # exchanges it for a publish token that lives about 30 minutes and is revoked
+  # when the job ends. crates.io accepts it only from this repo, this workflow
+  # file and the `crates-io` environment, as set in the crate's Trusted
+  # Publishing settings on crates.io.
+  #
+  # The job refuses a tag that does not match Cargo.toml's version or is not
+  # on main, and skips publishing if the version is already on crates.io.
+  publish:
+    name: Publish to crates.io
+    needs: release
+    runs-on: ubuntu-latest
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Full history, so the tag can be checked against main.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      # No build cache here on purpose: a restored target/ from another run
+      # must not be able to influence what gets published.
+
+      - name: Check the tag against Cargo.toml and main
+        id: version
+        env:
+          # The release job tags v<inputs.version> on a workflow_dispatch run.
+          TAG: ${{ github.event_name == 'workflow_dispatch' && format('v{0}', inputs.version) || github.ref_name }}
+        run: |
+          set -euo pipefail
+          name=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].name')
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          if [ "$name" != "typescript-language-server" ]; then
+            echo "::error::Cargo.toml names $name, expected typescript-language-server"
+            exit 1
+          fi
+          if [ "${TAG#v}" != "$version" ]; then
+            echo "::error::Tag $TAG does not match Cargo.toml version $version"
+            exit 1
+          fi
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::Tag $TAG is not on main"
+            exit 1
+          fi
+          # A re-run after a successful publish must not fail on "already exists".
+          status=$(curl -sS -o /dev/null -w '%{http_code}' \
+            -A 'typescript-language-server-release-workflow (+https://github.com/quinnjr/typescript-language-server)' \
+            "https://crates.io/api/v1/crates/$name/$version")
+          if [ "$status" = "200" ]; then
+            echo "::notice::$name $version is already on crates.io; nothing to publish"
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          elif [ "$status" = "404" ]; then
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::crates.io answered HTTP $status for $name $version"
+            exit 1
+          fi
+
+      - name: Authenticate with crates.io
+        if: steps.version.outputs.published == 'false'
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish
+        if: steps.version.outputs.published == 'false'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --locked
