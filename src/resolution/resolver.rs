@@ -1,11 +1,10 @@
 //! Module resolution implementation
-//! Reserved for cross-file navigation features
 
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
 
-use super::node_modules::resolve_node_module;
+use super::node_modules::{resolve_node_module, try_resolve_file};
 use super::tsconfig::TsConfig;
 
 /// The result of module resolution
@@ -58,6 +57,23 @@ impl ModuleResolver {
             path_mappings: Vec::new(),
             base_url: None,
         }
+    }
+
+    /// Create a resolver with the nearest tsconfig.json or jsconfig.json above a file
+    pub fn for_file(file: &Path) -> Self {
+        // shortcut: reads the config on every call, cache it when requests resolve many modules
+        for dir in file.ancestors().skip(1) {
+            for name in ["tsconfig.json", "jsconfig.json"] {
+                let path = dir.join(name);
+                if path.is_file() {
+                    return match TsConfig::load(&path) {
+                        Ok(config) => Self::with_tsconfig(dir.to_path_buf(), &config),
+                        Err(_) => Self::new(dir.to_path_buf()),
+                    };
+                }
+            }
+        }
+        Self::default()
     }
 
     /// Create a resolver with tsconfig settings
@@ -125,7 +141,7 @@ impl ModuleResolver {
                     let base = self.base_url.as_ref().unwrap_or(&self.base_dir);
                     let full_path = base.join(&resolved_target);
 
-                    if let Some(resolved) = self.try_resolve_file(&full_path) {
+                    if let Some(resolved) = try_resolve_file(&full_path) {
                         return Some(ResolvedModule {
                             path: resolved,
                             is_external: false,
@@ -142,24 +158,22 @@ impl ModuleResolver {
     fn resolve_relative(&self, specifier: &str, from_dir: &Path) -> Option<ResolvedModule> {
         let target_path = from_dir.join(specifier);
 
-        self.try_resolve_file(&target_path)
-            .map(|path| ResolvedModule {
-                path,
-                is_external: false,
-                specifier: specifier.to_string(),
-            })
+        try_resolve_file(&target_path).map(|path| ResolvedModule {
+            path,
+            is_external: false,
+            specifier: specifier.to_string(),
+        })
     }
 
     /// Resolve from base URL
     fn resolve_from_base_url(&self, specifier: &str, base_url: &Path) -> Option<ResolvedModule> {
         let target_path = base_url.join(specifier);
 
-        self.try_resolve_file(&target_path)
-            .map(|path| ResolvedModule {
-                path,
-                is_external: false,
-                specifier: specifier.to_string(),
-            })
+        try_resolve_file(&target_path).map(|path| ResolvedModule {
+            path,
+            is_external: false,
+            specifier: specifier.to_string(),
+        })
     }
 
     /// Resolve from node_modules
@@ -169,47 +183,6 @@ impl ModuleResolver {
             is_external: true,
             specifier: specifier.to_string(),
         })
-    }
-
-    /// Try to resolve a file path, handling extensions
-    fn try_resolve_file(&self, path: &Path) -> Option<PathBuf> {
-        // If the path already has an extension and exists, use it
-        if path.exists() && path.is_file() {
-            return Some(path.to_path_buf());
-        }
-
-        // Try adding extensions
-        let extensions = [
-            ".ts", ".tsx", ".d.ts", ".js", ".jsx", ".mts", ".mjs", ".cts", ".cjs",
-        ];
-
-        for ext in extensions {
-            let with_ext = path.with_extension(ext.trim_start_matches('.'));
-            if with_ext.exists() && with_ext.is_file() {
-                return Some(with_ext);
-            }
-        }
-
-        // Try as directory with index file
-        if path.is_dir() {
-            for ext in extensions {
-                let index = path.join(format!("index{}", ext));
-                if index.exists() && index.is_file() {
-                    return Some(index);
-                }
-            }
-        }
-
-        // Try with /index added
-        let as_dir = path.to_path_buf();
-        for ext in extensions {
-            let index = as_dir.join(format!("index{}", ext));
-            if index.exists() && index.is_file() {
-                return Some(index);
-            }
-        }
-
-        None
     }
 }
 
@@ -222,7 +195,10 @@ fn match_path_pattern(pattern: &str, specifier: &str) -> Option<String> {
             let prefix = parts[0];
             let suffix = parts[1];
 
-            if specifier.starts_with(prefix) && specifier.ends_with(suffix) {
+            if specifier.len() >= prefix.len() + suffix.len()
+                && specifier.starts_with(prefix)
+                && specifier.ends_with(suffix)
+            {
                 let matched_len = specifier.len() - prefix.len() - suffix.len();
                 let matched = &specifier[prefix.len()..prefix.len() + matched_len];
                 return Some(matched.to_string());
@@ -251,6 +227,12 @@ mod tests {
         assert_eq!(resolver.mode, ModuleResolution::Node);
         assert!(resolver.path_mappings.is_empty());
         assert!(resolver.base_url.is_none());
+    }
+
+    #[test]
+    fn test_path_pattern_longer_than_specifier() {
+        assert_eq!(match_path_pattern("a*a", "a"), None);
+        assert_eq!(match_path_pattern("a*a", "aa"), Some(String::new()));
     }
 
     #[test]
@@ -439,8 +421,7 @@ mod tests {
 
     #[test]
     fn test_try_resolve_file_nonexistent() {
-        let resolver = ModuleResolver::new(PathBuf::from("/test"));
-        let result = resolver.try_resolve_file(&PathBuf::from("/nonexistent/file.ts"));
+        let result = try_resolve_file(&PathBuf::from("/nonexistent/file.ts"));
         assert!(result.is_none());
     }
 
