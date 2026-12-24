@@ -4,6 +4,7 @@ pub mod definition;
 pub mod diagnostics;
 pub mod folding;
 pub mod hover;
+pub mod import_definition;
 pub mod inlay_hints;
 pub mod references;
 pub mod rename;

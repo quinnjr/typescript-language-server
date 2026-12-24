@@ -43,7 +43,7 @@ impl<'a> Binder<'a> {
     fn visit_node(&mut self, node: Node) {
         match node.kind() {
             // Declarations that create symbols
-            "function_declaration" | "generator_function_declaration" => {
+            "function_declaration" | "generator_function_declaration" | "function_signature" => {
                 self.bind_function_declaration(node)
             }
             "class_declaration" | "abstract_class_declaration" => self.bind_class_declaration(node),
@@ -166,10 +166,8 @@ impl<'a> Binder<'a> {
             self.record_reference(name);
         }
 
-        // Create scope for function body
-        if let Some(body) = body_node {
-            self.bind_function_scope(node, body);
-        }
+        // Create scope for function body. A signature has no body
+        self.bind_function_scope(node, body_node.unwrap_or(node));
     }
 
     /// Bind the parameters, types and body of a function in a new scope that covers `range_node`
