@@ -1,31 +1,43 @@
-use tower_lsp::lsp_types::{Position, Range, SelectionRange};
+use tower_lsp::lsp_types::{Position, SelectionRange};
 use tree_sitter::Tree;
 
+use crate::position::{Utf16Columns, point_at};
+
 /// Get selection ranges for given positions (smart expand/shrink selection)
-pub fn get_selection_ranges(tree: &Tree, positions: &[Position]) -> Vec<SelectionRange> {
+pub fn get_selection_ranges(
+    tree: &Tree,
+    source: &str,
+    positions: &[Position],
+) -> Vec<SelectionRange> {
+    let columns = Utf16Columns::new(source);
     positions
         .iter()
-        .filter_map(|pos| get_selection_range_at(tree, *pos))
+        .filter_map(|pos| get_selection_range_at(tree, source, &columns, *pos))
         .collect()
 }
 
-fn get_selection_range_at(tree: &Tree, position: Position) -> Option<SelectionRange> {
+fn get_selection_range_at(
+    tree: &Tree,
+    source: &str,
+    columns: &Utf16Columns,
+    position: Position,
+) -> Option<SelectionRange> {
     let root = tree.root_node();
 
-    let point = tree_sitter::Point {
-        row: position.line as usize,
-        column: position.character as usize,
-    };
+    let point = point_at(source, position);
 
     // Find the smallest node containing the position
     let node = root.descendant_for_point_range(point, point)?;
 
     // Build selection range hierarchy from innermost to outermost
-    build_selection_range(node)
+    build_selection_range(node, columns)
 }
 
-fn build_selection_range(node: tree_sitter::Node) -> Option<SelectionRange> {
-    let range = node_to_range(&node);
+fn build_selection_range(
+    node: tree_sitter::Node,
+    columns: &Utf16Columns,
+) -> Option<SelectionRange> {
+    let range = columns.range(&node);
 
     // Get parent's selection range
     let parent = if let Some(parent_node) = node.parent() {
@@ -35,27 +47,18 @@ fn build_selection_range(node: tree_sitter::Node) -> Option<SelectionRange> {
         {
             // Use grandparent if parent has same range
             if let Some(grandparent) = parent_node.parent() {
-                build_selection_range(grandparent).map(Box::new)
+                build_selection_range(grandparent, columns).map(Box::new)
             } else {
                 None
             }
         } else {
-            build_selection_range(parent_node).map(Box::new)
+            build_selection_range(parent_node, columns).map(Box::new)
         }
     } else {
         None
     };
 
     Some(SelectionRange { range, parent })
-}
-
-fn node_to_range(node: &tree_sitter::Node) -> Range {
-    let start = node.start_position();
-    let end = node.end_position();
-    Range {
-        start: Position::new(start.row as u32, start.column as u32),
-        end: Position::new(end.row as u32, end.column as u32),
-    }
 }
 
 #[cfg(test)]
@@ -76,7 +79,7 @@ mod tests {
         let code = "const x = 42;";
         let tree = parse_typescript(code);
 
-        let ranges = get_selection_ranges(&tree, &[Position::new(0, 6)]);
+        let ranges = get_selection_ranges(&tree, code, &[Position::new(0, 6)]);
         assert!(!ranges.is_empty());
 
         let range = &ranges[0];
@@ -90,7 +93,7 @@ mod tests {
         let code = "const x = 42;";
         let tree = parse_typescript(code);
 
-        let ranges = get_selection_ranges(&tree, &[Position::new(0, 6)]);
+        let ranges = get_selection_ranges(&tree, code, &[Position::new(0, 6)]);
         assert!(!ranges.is_empty());
 
         // The selection range should have a parent
@@ -105,7 +108,7 @@ mod tests {
         let tree = parse_typescript(code);
 
         let positions = vec![Position::new(0, 6), Position::new(1, 6)];
-        let ranges = get_selection_ranges(&tree, &positions);
+        let ranges = get_selection_ranges(&tree, code, &positions);
 
         assert_eq!(ranges.len(), 2);
     }
@@ -120,7 +123,7 @@ mod tests {
         let tree = parse_typescript(code);
 
         // Position inside the if block
-        let ranges = get_selection_ranges(&tree, &[Position::new(2, 15)]);
+        let ranges = get_selection_ranges(&tree, code, &[Position::new(2, 15)]);
         assert!(!ranges.is_empty());
 
         // Should have multiple parent levels
@@ -141,7 +144,7 @@ mod tests {
         let code = "const x = 42;";
         let tree = parse_typescript(code);
 
-        let ranges = get_selection_ranges(&tree, &[]);
+        let ranges = get_selection_ranges(&tree, code, &[]);
         assert!(ranges.is_empty());
     }
 
@@ -153,7 +156,7 @@ mod tests {
         let tree = parse_typescript(code);
 
         // Position on "return"
-        let ranges = get_selection_ranges(&tree, &[Position::new(1, 6)]);
+        let ranges = get_selection_ranges(&tree, code, &[Position::new(1, 6)]);
         assert!(!ranges.is_empty());
     }
 
@@ -167,7 +170,7 @@ mod tests {
         let tree = parse_typescript(code);
 
         // Position on "this"
-        let ranges = get_selection_ranges(&tree, &[Position::new(2, 15)]);
+        let ranges = get_selection_ranges(&tree, code, &[Position::new(2, 15)]);
         assert!(!ranges.is_empty());
     }
 
@@ -177,7 +180,7 @@ mod tests {
         let tree = parse_typescript(code);
 
         // Position inside string
-        let ranges = get_selection_ranges(&tree, &[Position::new(0, 14)]);
+        let ranges = get_selection_ranges(&tree, code, &[Position::new(0, 14)]);
         assert!(!ranges.is_empty());
     }
 
@@ -187,7 +190,7 @@ mod tests {
         let tree = parse_typescript(code);
 
         // Position on middle element
-        let ranges = get_selection_ranges(&tree, &[Position::new(0, 16)]);
+        let ranges = get_selection_ranges(&tree, code, &[Position::new(0, 16)]);
         assert!(!ranges.is_empty());
     }
 
@@ -197,7 +200,7 @@ mod tests {
         let tree = parse_typescript(code);
 
         // Position on property
-        let ranges = get_selection_ranges(&tree, &[Position::new(0, 16)]);
+        let ranges = get_selection_ranges(&tree, code, &[Position::new(0, 16)]);
         assert!(!ranges.is_empty());
     }
 
@@ -207,7 +210,7 @@ mod tests {
         let code = "const x = 1 + 2;";
         let tree = parse_typescript(code);
 
-        let ranges = get_selection_ranges(&tree, &[Position::new(0, 10)]);
+        let ranges = get_selection_ranges(&tree, code, &[Position::new(0, 10)]);
         assert!(!ranges.is_empty());
 
         let range = &ranges[0];

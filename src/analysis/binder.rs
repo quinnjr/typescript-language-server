@@ -1,7 +1,8 @@
-use tower_lsp::lsp_types::{Position, Range};
+use tower_lsp::lsp_types::Range;
 use tree_sitter::{Node, Tree};
 
 use super::{ScopeKind, SymbolFlags, SymbolTable};
+use crate::position::Utf16Columns;
 
 /// The binder walks the AST and creates symbols and scopes
 pub struct Binder<'a> {
@@ -9,6 +10,7 @@ pub struct Binder<'a> {
     symbol_table: SymbolTable,
     current_scope: u32,
     references: Vec<Reference>,
+    columns: Utf16Columns,
 }
 
 /// An identifier to resolve once all declarations are known
@@ -27,6 +29,7 @@ impl<'a> Binder<'a> {
             symbol_table: SymbolTable::new(),
             current_scope: 0,
             references: Vec::new(),
+            columns: Utf16Columns::new(source),
         }
     }
 
@@ -595,12 +598,7 @@ impl<'a> Binder<'a> {
     }
 
     fn node_range(&self, node: &Node) -> Range {
-        let start = node.start_position();
-        let end = node.end_position();
-        Range {
-            start: Position::new(start.row as u32, start.column as u32),
-            end: Position::new(end.row as u32, end.column as u32),
-        }
+        self.columns.range(node)
     }
 
     fn has_child_kind(&self, node: &Node, kind: &str) -> bool {
@@ -619,6 +617,7 @@ pub fn bind_document(tree: &Tree, source: &str) -> SymbolTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tower_lsp::lsp_types::Position;
     use tree_sitter::Parser;
 
     fn parse_and_bind(code: &str) -> SymbolTable {

@@ -217,7 +217,7 @@ impl LanguageServer for Backend {
 
         let ranges = if let Some(doc) = self.document_manager.get(uri) {
             if let Some(ref tree) = doc.tree {
-                selection_range::get_selection_ranges(tree, positions)
+                selection_range::get_selection_ranges(tree, &doc.content, positions)
             } else {
                 Vec::new()
             }

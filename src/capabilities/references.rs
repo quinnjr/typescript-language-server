@@ -1,6 +1,7 @@
 use tower_lsp::lsp_types::{Location, Position, Url};
 
 use crate::analysis::SymbolTable;
+use crate::position::byte_column;
 
 /// Find all references to the symbol at the given position
 pub fn get_references(
@@ -58,11 +59,10 @@ fn find_identifier_at_position(source: &str, position: Position) -> Option<Strin
     }
 
     let line = lines[line_idx];
-    let col = position.character as usize;
-
-    if col > line.len() {
-        return None;
-    }
+    // Index into the characters of the line
+    let col = line[..byte_column(line, position.character)]
+        .chars()
+        .count();
 
     // Find the start and end of the identifier
     let chars: Vec<char> = line.chars().collect();

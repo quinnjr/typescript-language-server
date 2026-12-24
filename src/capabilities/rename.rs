@@ -1,9 +1,10 @@
 use std::collections::HashMap;
 
 use tower_lsp::lsp_types::{Position, Range, TextEdit, Url, WorkspaceEdit};
-use tree_sitter::{Point, Tree};
+use tree_sitter::Tree;
 
 use crate::analysis::{Symbol, SymbolTable};
+use crate::position::{byte_column, point_at};
 
 /// Prepare rename - check if renaming is valid at this position
 pub fn prepare_rename(
@@ -30,7 +31,7 @@ pub fn rename_symbol(
     let edits = symbol_ranges(symbol)
         .map(|range| TextEdit {
             range,
-            new_text: replacement_text(tree, range, &symbol.name, new_name),
+            new_text: replacement_text(tree, source, range, &symbol.name, new_name),
         })
         .collect();
 
@@ -63,11 +64,16 @@ fn symbol_ranges(symbol: &Symbol) -> impl Iterator<Item = Range> {
 
 /// Text for one renamed place. Where the name also names a property, import or export,
 /// keep that name: `{ a }` becomes `{ a: b }`
-fn replacement_text(tree: &Tree, range: Range, old_name: &str, new_name: &str) -> String {
-    let point = |p: Position| Point::new(p.line as usize, p.character as usize);
+fn replacement_text(
+    tree: &Tree,
+    source: &str,
+    range: Range,
+    old_name: &str,
+    new_name: &str,
+) -> String {
     let node = tree
         .root_node()
-        .descendant_for_point_range(point(range.start), point(range.end));
+        .descendant_for_point_range(point_at(source, range.start), point_at(source, range.end));
     let parent = node.and_then(|n| n.parent());
     let has_alias = parent.is_some_and(|p| p.child_by_field_name("alias").is_some());
 
@@ -90,11 +96,10 @@ fn find_identifier_at_position(source: &str, position: Position) -> Option<Strin
     }
 
     let line = lines[line_idx];
-    let col = position.character as usize;
-
-    if col > line.len() {
-        return None;
-    }
+    // Index into the characters of the line
+    let col = line[..byte_column(line, position.character)]
+        .chars()
+        .count();
 
     let chars: Vec<char> = line.chars().collect();
 
