@@ -552,7 +552,7 @@ impl<'a> Binder<'a> {
             is_export = matches!(parent.kind(), "export_specifier" | "export_statement");
         }
 
-        let is_type = node.kind() == "type_identifier";
+        let is_type = node.kind() == "type_identifier" || is_type_qualifier(node);
         self.references.push(Reference {
             name: self.node_text(&node),
             range: self.node_range(&node),
@@ -608,6 +608,15 @@ impl<'a> Binder<'a> {
         let result = node.children(&mut cursor).any(|c| c.kind() == kind);
         result
     }
+}
+
+/// `A` in the type `A.B.C` names an import, enum or namespace, never a variable
+fn is_type_qualifier(node: Node) -> bool {
+    let mut parent = node.parent();
+    while let Some(nested) = parent.filter(|p| p.kind() == "nested_identifier") {
+        parent = nested.parent();
+    }
+    parent.is_some_and(|p| p.kind() == "nested_type_identifier")
 }
 
 /// Bind a document and return the symbol table
@@ -1161,6 +1170,11 @@ mod tests {
         assert_rename(
             "import * as ^ns from './a';\nns.f();\nlet v: ns.T;",
             "import * as NEW from './a';\nNEW.f();\nlet v: NEW.T;",
+        );
+        // A variable with the same name does not shadow the import in a type
+        assert_rename(
+            "import * as ^ns from './a';\nfunction f() { const ns: ns.T | ns.a.U = 1; return ns; }",
+            "import * as NEW from './a';\nfunction f() { const ns: NEW.T | NEW.a.U = 1; return ns; }",
         );
     }
 }
