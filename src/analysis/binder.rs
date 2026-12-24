@@ -78,7 +78,17 @@ impl<'a> Binder<'a> {
             "catch_clause" => self.bind_catch_clause(node),
 
             // Identifiers (references)
-            "identifier" | "type_identifier" => self.record_reference(node),
+            "identifier"
+            | "type_identifier"
+            | "shorthand_property_identifier"
+            | "shorthand_property_identifier_pattern" => self.record_reference(node),
+
+            // Parameters of signatures and names of tuple elements declare nothing
+            "required_parameter" | "optional_parameter" => {
+                if let Some(type_node) = node.child_by_field_name("type") {
+                    self.visit_node(type_node);
+                }
+            }
 
             // Signatures and function types can declare type parameters
             _ if node.child_by_field_name("type_parameters").is_some() => {
@@ -527,9 +537,6 @@ impl<'a> Binder<'a> {
             let is_field = |name| parent.child_by_field_name(name) == Some(node);
             // These identifiers do not refer to a variable or type in scope
             let is_other_name = match parent.kind() {
-                "required_parameter" | "optional_parameter" => {
-                    is_field("pattern") || is_field("name")
-                }
                 "index_signature" | "nested_type_identifier" => is_field("name"),
                 "namespace_export" => true,
                 "export_specifier" => {
