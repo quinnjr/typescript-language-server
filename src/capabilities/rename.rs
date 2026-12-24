@@ -11,8 +11,7 @@ pub fn prepare_rename(
     position: Position,
 ) -> Option<tower_lsp::lsp_types::Range> {
     let identifier = find_identifier_at_position(source, position)?;
-    let scope_id = symbol_table.scope_at_position(position);
-    let symbol_id = symbol_table.lookup(&identifier, scope_id)?;
+    let symbol_id = symbol_table.symbol_for_identifier(&identifier, position)?;
     let symbol = symbol_table.get_symbol(symbol_id)?;
 
     // Return the range of the identifier being renamed
@@ -28,8 +27,7 @@ pub fn rename_symbol(
     uri: &Url,
 ) -> Option<WorkspaceEdit> {
     let identifier = find_identifier_at_position(source, position)?;
-    let scope_id = symbol_table.scope_at_position(position);
-    let symbol_id = symbol_table.lookup(&identifier, scope_id)?;
+    let symbol_id = symbol_table.symbol_for_identifier(&identifier, position)?;
     let symbol = symbol_table.get_symbol(symbol_id)?;
 
     let mut edits = Vec::new();
