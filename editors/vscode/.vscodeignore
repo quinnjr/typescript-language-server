@@ -3,7 +3,7 @@ src/
 out/
 
 # Configuration files
-.eslintrc.json
+eslint.config.mjs
 tsconfig.json
 vitest.config.mts
 .gitignore
