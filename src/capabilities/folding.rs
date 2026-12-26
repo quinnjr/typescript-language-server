@@ -1,14 +1,20 @@
-use tower_lsp::lsp_types::{FoldingRange, FoldingRangeKind};
+use tower_lsp::lsp_types::{FoldingRange, FoldingRangeKind, Range};
 use tree_sitter::Tree;
 
+use crate::position::Utf16Columns;
+
 /// Get folding ranges for a document
-pub fn get_folding_ranges(tree: &Tree, _source: &str) -> Vec<FoldingRange> {
+pub fn get_folding_ranges(tree: &Tree, source: &str) -> Vec<FoldingRange> {
     let mut ranges = Vec::new();
-    collect_folding_ranges(tree.root_node(), &mut ranges);
+    collect_folding_ranges(tree.root_node(), &Utf16Columns::new(source), &mut ranges);
     ranges
 }
 
-fn collect_folding_ranges(node: tree_sitter::Node, ranges: &mut Vec<FoldingRange>) {
+fn collect_folding_ranges(
+    node: tree_sitter::Node,
+    columns: &Utf16Columns,
+    ranges: &mut Vec<FoldingRange>,
+) {
     let kind = node.kind();
 
     // Determine if this node should be foldable and what kind
@@ -61,16 +67,15 @@ fn collect_folding_ranges(node: tree_sitter::Node, ranges: &mut Vec<FoldingRange
     };
 
     if let Some(fold_kind) = folding_kind {
-        let start = node.start_position();
-        let end = node.end_position();
+        let Range { start, end } = columns.range(&node);
 
         // Only create folding range if it spans multiple lines
-        if start.row < end.row {
+        if start.line < end.line {
             ranges.push(FoldingRange {
-                start_line: start.row as u32,
-                start_character: Some(start.column as u32),
-                end_line: end.row as u32,
-                end_character: Some(end.column as u32),
+                start_line: start.line,
+                start_character: Some(start.character),
+                end_line: end.line,
+                end_character: Some(end.character),
                 kind: Some(fold_kind),
                 collapsed_text: None,
             });
@@ -80,7 +85,7 @@ fn collect_folding_ranges(node: tree_sitter::Node, ranges: &mut Vec<FoldingRange
     // Recurse into children
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_folding_ranges(child, ranges);
+        collect_folding_ranges(child, columns, ranges);
     }
 }
 

@@ -1,6 +1,7 @@
 use tower_lsp::lsp_types::{GotoDefinitionResponse, Location, Position, Url};
 
 use crate::analysis::SymbolTable;
+use crate::position::byte_column;
 
 /// Find the definition of the symbol at the given position
 pub fn get_definition(
@@ -12,11 +13,8 @@ pub fn get_definition(
     // First, find what identifier is at the position
     let identifier = find_identifier_at_position(source, position)?;
 
-    // Find the scope at this position
-    let scope_id = symbol_table.scope_at_position(position);
-
     // Look up the symbol
-    let symbol_id = symbol_table.lookup(&identifier, scope_id)?;
+    let symbol_id = symbol_table.symbol_for_identifier(&identifier, position)?;
     let symbol = symbol_table.get_symbol(symbol_id)?;
 
     // Return the definition location
@@ -38,11 +36,10 @@ fn find_identifier_at_position(source: &str, position: Position) -> Option<Strin
     }
 
     let line = lines[line_idx];
-    let col = position.character as usize;
-
-    if col > line.len() {
-        return None;
-    }
+    // Index into the characters of the line
+    let col = line[..byte_column(line, position.character)]
+        .chars()
+        .count();
 
     // Find the start and end of the identifier
     let chars: Vec<char> = line.chars().collect();

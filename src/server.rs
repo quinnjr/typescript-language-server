@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::Mutex;
 
 use tower_lsp::jsonrpc::Result;
@@ -5,8 +6,8 @@ use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer};
 
 use crate::capabilities::{
-    code_actions, completions, definition, diagnostics, folding, hover, inlay_hints, references,
-    rename, selection_range, semantic_tokens, signature_help, symbols,
+    code_actions, completions, definition, diagnostics, folding, hover, import_definition,
+    inlay_hints, references, rename, selection_range, semantic_tokens, signature_help, symbols,
 };
 use crate::document::DocumentManager;
 use crate::parser::SourceParser;
@@ -217,7 +218,7 @@ impl LanguageServer for Backend {
 
         let ranges = if let Some(doc) = self.document_manager.get(uri) {
             if let Some(ref tree) = doc.tree {
-                selection_range::get_selection_ranges(tree, positions)
+                selection_range::get_selection_ranges(tree, &doc.content, positions)
             } else {
                 Vec::new()
             }
@@ -234,6 +235,18 @@ impl LanguageServer for Backend {
     ) -> Result<Option<GotoDefinitionResponse>> {
         let uri = &params.text_document_position_params.text_document.uri;
         let position = params.text_document_position_params.position;
+
+        // The document must not stay locked while other files are read
+        let import = self
+            .document_manager
+            .get(uri)
+            .and_then(|doc| import_definition::get_imported_name(&doc, position));
+        let read = |path: &Path| self.document_manager.read(path);
+        if let Some(location) =
+            import.and_then(|import| import_definition::find_definition(import, uri, &read))
+        {
+            return Ok(Some(GotoDefinitionResponse::Scalar(location)));
+        }
 
         let result = if let Some(doc) = self.document_manager.get(uri) {
             if let Some(ref symbol_table) = doc.symbol_table {
@@ -300,8 +313,12 @@ impl LanguageServer for Backend {
         let new_name = &params.new_name;
 
         let result = if let Some(doc) = self.document_manager.get(uri) {
-            if let Some(ref symbol_table) = doc.symbol_table {
-                rename::rename_symbol(symbol_table, &doc.content, position, new_name, uri)
+            if let Some(ref tree) = doc.tree {
+                if let Some(ref symbol_table) = doc.symbol_table {
+                    rename::rename_symbol(tree, &doc.content, symbol_table, position, new_name, uri)
+                } else {
+                    None
+                }
             } else {
                 None
             }

@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use dashmap::DashMap;
 use tower_lsp::lsp_types::Url;
 use tree_sitter::Tree;
@@ -141,6 +143,16 @@ impl DocumentManager {
     /// Get a reference to a document
     pub fn get(&self, uri: &Url) -> Option<dashmap::mapref::one::Ref<'_, Url, Document>> {
         self.documents.get(uri)
+    }
+
+    /// Read a file: the open document if there is one, otherwise the file on disk
+    pub fn read(&self, path: &Path) -> Option<String> {
+        let open_document = self
+            .documents
+            .iter()
+            .find(|doc| doc.key().to_file_path().is_ok_and(|p| p == path))
+            .map(|doc| doc.content.clone());
+        open_document.or_else(|| std::fs::read_to_string(path).ok())
     }
 }
 
@@ -359,6 +371,21 @@ mod tests {
 
         manager.close(&uri);
         assert!(manager.get(&uri).is_none());
+    }
+
+    #[test]
+    fn test_document_manager_read_prefers_open_document() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("a.ts");
+        std::fs::write(&path, "saved").unwrap();
+        let manager = DocumentManager::new();
+        assert_eq!(manager.read(&path).as_deref(), Some("saved"));
+
+        let uri = Url::from_file_path(&path).unwrap();
+        let mut parser = SourceParser::default();
+        manager.open(uri, "unsaved".to_string(), 1, &mut parser);
+        assert_eq!(manager.read(&path).as_deref(), Some("unsaved"));
+        assert!(manager.read(&dir.path().join("b.ts")).is_none());
     }
 
     #[test]

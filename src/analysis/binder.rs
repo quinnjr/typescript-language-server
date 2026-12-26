@@ -1,13 +1,25 @@
-use tower_lsp::lsp_types::{Position, Range};
+use tower_lsp::lsp_types::Range;
 use tree_sitter::{Node, Tree};
 
 use super::{ScopeKind, SymbolFlags, SymbolTable};
+use crate::position::Utf16Columns;
 
 /// The binder walks the AST and creates symbols and scopes
 pub struct Binder<'a> {
     source: &'a str,
     symbol_table: SymbolTable,
     current_scope: u32,
+    references: Vec<Reference>,
+    columns: Utf16Columns,
+}
+
+/// An identifier to resolve once all declarations are known
+struct Reference {
+    name: String,
+    range: Range,
+    scope_id: u32,
+    is_value: bool,
+    is_type: bool,
 }
 
 impl<'a> Binder<'a> {
@@ -16,20 +28,25 @@ impl<'a> Binder<'a> {
             source,
             symbol_table: SymbolTable::new(),
             current_scope: 0,
+            references: Vec::new(),
+            columns: Utf16Columns::new(source),
         }
     }
 
     /// Bind a parsed tree and return the symbol table
     pub fn bind(mut self, tree: &Tree) -> SymbolTable {
         self.visit_node(tree.root_node());
+        self.resolve_references();
         self.symbol_table
     }
 
     fn visit_node(&mut self, node: Node) {
         match node.kind() {
             // Declarations that create symbols
-            "function_declaration" => self.bind_function_declaration(node),
-            "class_declaration" => self.bind_class_declaration(node),
+            "function_declaration" | "generator_function_declaration" | "function_signature" => {
+                self.bind_function_declaration(node)
+            }
+            "class_declaration" | "abstract_class_declaration" => self.bind_class_declaration(node),
             "interface_declaration" => self.bind_interface_declaration(node),
             "type_alias_declaration" => self.bind_type_alias_declaration(node),
             "enum_declaration" => self.bind_enum_declaration(node),
@@ -37,18 +54,49 @@ impl<'a> Binder<'a> {
             "variable_declaration" => self.bind_variable_declaration(node),
             "import_statement" => self.bind_import_statement(node),
 
-            // Scope-creating nodes
-            "arrow_function" => self.bind_arrow_function(node),
-            "method_definition" => self.bind_method_definition(node),
-            "statement_block" => self.bind_block(node),
-            "if_statement" | "for_statement" | "for_in_statement" | "for_of_statement"
-            | "while_statement" | "do_statement" | "switch_statement" => {
-                self.bind_control_flow(node)
+            "type_parameter" | "infer_type" | "mapped_type_clause" => {
+                self.bind_type_parameter(node)
             }
+
+            // The name of a function or class expression is only visible inside it
+            "function_expression" | "generator_function" => {
+                self.in_scope(ScopeKind::Block, node, |b| {
+                    b.bind_function_declaration(node)
+                })
+            }
+            // The `class` keyword token has the same kind
+            "class" if node.is_named() => {
+                self.in_scope(ScopeKind::Block, node, |b| b.bind_class_declaration(node))
+            }
+
+            // Scope-creating nodes
+            "arrow_function" => self.bind_function_scope(node, node),
+            "method_definition" => self.bind_method_definition(node),
+            "statement_block" | "conditional_type" | "index_signature" => {
+                self.in_scope(ScopeKind::Block, node, |b| b.visit_children(node))
+            }
+            "for_statement" => self.in_scope(ScopeKind::ForLoop, node, |b| b.visit_children(node)),
+            "for_in_statement" => self.bind_for_in_statement(node),
+            "switch_body" => self.in_scope(ScopeKind::Switch, node, |b| b.visit_children(node)),
             "catch_clause" => self.bind_catch_clause(node),
 
             // Identifiers (references)
-            "identifier" => self.bind_identifier_reference(node),
+            "identifier"
+            | "type_identifier"
+            | "shorthand_property_identifier"
+            | "shorthand_property_identifier_pattern" => self.record_reference(node),
+
+            // Parameters of signatures and names of tuple elements declare nothing
+            "required_parameter" | "optional_parameter" => {
+                if let Some(type_node) = node.child_by_field_name("type") {
+                    self.visit_node(type_node);
+                }
+            }
+
+            // Signatures and function types can declare type parameters
+            _ if node.child_by_field_name("type_parameters").is_some() => {
+                self.in_scope(ScopeKind::Block, node, |b| b.visit_children(node))
+            }
 
             // Default: visit children
             _ => self.visit_children(node),
@@ -62,9 +110,31 @@ impl<'a> Binder<'a> {
         }
     }
 
+    /// Visit the children of a node, declaring the one that is a binding pattern
+    fn visit_children_binding(&mut self, node: Node, pattern: Option<Node>, flags: SymbolFlags) {
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            if Some(child) == pattern {
+                self.bind_pattern(child, flags);
+            } else {
+                self.visit_node(child);
+            }
+        }
+    }
+
+    /// Run `bind` inside a new scope that covers `node`
+    fn in_scope(&mut self, kind: ScopeKind, node: Node, bind: impl FnOnce(&mut Self)) {
+        let range = self.node_range(&node);
+        let scope_id = self
+            .symbol_table
+            .create_scope(kind, self.current_scope, range);
+        let old_scope = std::mem::replace(&mut self.current_scope, scope_id);
+        bind(self);
+        self.current_scope = old_scope;
+    }
+
     fn bind_function_declaration(&mut self, node: Node) {
         let name_node = node.child_by_field_name("name");
-        let params_node = node.child_by_field_name("parameters");
         let body_node = node.child_by_field_name("body");
 
         // Create symbol for the function
@@ -91,116 +161,68 @@ impl<'a> Binder<'a> {
                 self.node_range(&name),
                 self.current_scope,
             );
+
+            // Links overloads and repeated declarations to one symbol
+            self.record_reference(name);
         }
 
-        // Create scope for function body
-        if let Some(body) = body_node {
-            let scope_id = self.symbol_table.create_scope(
-                ScopeKind::Function,
-                self.current_scope,
-                self.node_range(&body),
-            );
-
-            let old_scope = self.current_scope;
-            self.current_scope = scope_id;
-
-            // Bind parameters
-            if let Some(params) = params_node {
-                self.bind_parameters(params);
-            }
-
-            // Visit body
-            self.visit_children(body);
-
-            self.current_scope = old_scope;
-        }
+        // Create scope for function body. A signature has no body
+        self.bind_function_scope(node, body_node.unwrap_or(node));
     }
 
-    fn bind_arrow_function(&mut self, node: Node) {
-        let params_node = node.child_by_field_name("parameters");
-        let body_node = node.child_by_field_name("body");
+    /// Bind the parameters, types and body of a function in a new scope that covers `range_node`
+    fn bind_function_scope(&mut self, node: Node, range_node: Node) {
+        let name = node.child_by_field_name("name");
+        // Single arrow function parameter without parentheses: x => ...
+        let single_param = node.child_by_field_name("parameter");
 
-        // Create scope for arrow function
-        let scope_id = self.symbol_table.create_scope(
-            ScopeKind::Function,
-            self.current_scope,
-            self.node_range(&node),
-        );
-
-        let old_scope = self.current_scope;
-        self.current_scope = scope_id;
-
-        // Bind parameters (could be single identifier or parameter list)
-        if let Some(params) = params_node {
-            if params.kind() == "identifier" {
-                // Single parameter: (x) => ... or x => ...
-                let name = self.node_text(&params);
-                self.symbol_table.create_symbol(
-                    name,
-                    SymbolFlags::PARAMETER,
-                    self.node_range(&params),
-                    self.node_range(&params),
-                    self.current_scope,
-                );
-            } else {
-                self.bind_parameters(params);
+        self.in_scope(ScopeKind::Function, range_node, |b| {
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                match child.kind() {
+                    "identifier" if Some(child) == name => {}
+                    "identifier" if Some(child) == single_param => {
+                        b.bind_pattern(child, SymbolFlags::PARAMETER)
+                    }
+                    "formal_parameters" => b.bind_parameters(child),
+                    // The body shares the scope of the parameters
+                    "statement_block" => b.visit_children(child),
+                    _ => b.visit_node(child),
+                }
             }
-        } else if let Some(param) = node.child_by_field_name("parameter") {
-            // Single parameter without parentheses
-            let name = self.node_text(&param);
-            self.symbol_table.create_symbol(
-                name,
-                SymbolFlags::PARAMETER,
-                self.node_range(&param),
-                self.node_range(&param),
-                self.current_scope,
-            );
-        }
-
-        // Visit body
-        if let Some(body) = body_node {
-            self.visit_node(body);
-        }
-
-        self.current_scope = old_scope;
+        });
     }
 
     fn bind_parameters(&mut self, params: Node) {
         let mut cursor = params.walk();
         for child in params.children(&mut cursor) {
             match child.kind() {
-                "required_parameter" | "optional_parameter" | "rest_parameter" => {
-                    if let Some(pattern) = child.child_by_field_name("pattern") {
-                        self.bind_pattern(pattern, SymbolFlags::PARAMETER);
-                    } else {
-                        // Simple identifier parameter
-                        let mut param_cursor = child.walk();
-                        for param_child in child.children(&mut param_cursor) {
-                            if param_child.kind() == "identifier" {
-                                let name = self.node_text(&param_child);
-                                self.symbol_table.create_symbol(
-                                    name,
-                                    SymbolFlags::PARAMETER,
-                                    self.node_range(&child),
-                                    self.node_range(&param_child),
-                                    self.current_scope,
-                                );
-                                break;
-                            }
-                        }
-                    }
+                // TypeScript wraps each pattern together with its type and default value
+                "required_parameter" | "optional_parameter" => {
+                    let pattern = child.child_by_field_name("pattern");
+                    self.visit_children_binding(child, pattern, SymbolFlags::PARAMETER);
                 }
-                "identifier" => {
-                    let name = self.node_text(&child);
-                    self.symbol_table.create_symbol(
-                        name,
-                        SymbolFlags::PARAMETER,
-                        self.node_range(&child),
-                        self.node_range(&child),
-                        self.current_scope,
-                    );
-                }
-                _ => {}
+                // JavaScript lists the patterns directly
+                _ => self.bind_pattern(child, SymbolFlags::PARAMETER),
+            }
+        }
+    }
+
+    fn bind_type_parameter(&mut self, node: Node) {
+        let mut cursor = node.walk();
+        let mut declared = false;
+        for child in node.children(&mut cursor) {
+            if child.kind() == "type_identifier" && !declared {
+                declared = true;
+                self.symbol_table.create_symbol(
+                    self.node_text(&child),
+                    SymbolFlags::TYPE_PARAMETER,
+                    self.node_range(&node),
+                    self.node_range(&child),
+                    self.current_scope,
+                );
+            } else {
+                self.visit_node(child);
             }
         }
     }
@@ -229,20 +251,9 @@ impl<'a> Binder<'a> {
             );
         }
 
-        // Create scope for class body
+        // Create scope for class body, which also holds the type parameters
         if let Some(body) = body_node {
-            let scope_id = self.symbol_table.create_scope(
-                ScopeKind::Class,
-                self.current_scope,
-                self.node_range(&body),
-            );
-
-            let old_scope = self.current_scope;
-            self.current_scope = scope_id;
-
-            self.visit_children(body);
-
-            self.current_scope = old_scope;
+            self.in_scope(ScopeKind::Class, body, |b| b.visit_children(node));
         }
     }
 
@@ -268,7 +279,8 @@ impl<'a> Binder<'a> {
             );
         }
 
-        self.visit_children(node);
+        // Separate scope for the type parameters
+        self.in_scope(ScopeKind::Block, node, |b| b.visit_children(node));
     }
 
     fn bind_type_alias_declaration(&mut self, node: Node) {
@@ -293,7 +305,8 @@ impl<'a> Binder<'a> {
             );
         }
 
-        self.visit_children(node);
+        // Separate scope for the type parameters
+        self.in_scope(ScopeKind::Block, node, |b| b.visit_children(node));
     }
 
     fn bind_enum_declaration(&mut self, node: Node) {
@@ -344,74 +357,43 @@ impl<'a> Binder<'a> {
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
             if child.kind() == "variable_declarator" {
-                if let Some(name_node) = child.child_by_field_name("name") {
-                    self.bind_pattern(name_node, base_flags);
-                }
-
-                // Visit the initializer for references
-                if let Some(value) = child.child_by_field_name("value") {
-                    self.visit_node(value);
-                }
+                let name_node = child.child_by_field_name("name");
+                self.visit_children_binding(child, name_node, base_flags);
             }
         }
     }
 
     fn bind_pattern(&mut self, pattern: Node, flags: SymbolFlags) {
         match pattern.kind() {
-            "identifier" => {
-                let name = self.node_text(&pattern);
+            "identifier" | "shorthand_property_identifier_pattern" => {
+                let scope_id = if flags.contains(SymbolFlags::HOISTED) {
+                    self.symbol_table.hoist_scope(self.current_scope)
+                } else {
+                    self.current_scope
+                };
                 self.symbol_table.create_symbol(
-                    name,
+                    self.node_text(&pattern),
                     flags,
                     self.node_range(&pattern),
                     self.node_range(&pattern),
-                    self.current_scope,
+                    scope_id,
                 );
+
+                // Links repeated `var` declarations to one symbol
+                self.record_reference(pattern);
             }
-            "object_pattern" => {
+            "pair_pattern" => {
+                let value = pattern.child_by_field_name("value");
+                self.visit_children_binding(pattern, value, flags);
+            }
+            "assignment_pattern" | "object_assignment_pattern" => {
+                let left = pattern.child_by_field_name("left");
+                self.visit_children_binding(pattern, left, flags);
+            }
+            "object_pattern" | "array_pattern" | "rest_pattern" => {
                 let mut cursor = pattern.walk();
                 for child in pattern.children(&mut cursor) {
-                    if child.kind() == "shorthand_property_identifier_pattern" {
-                        let name = self.node_text(&child);
-                        self.symbol_table.create_symbol(
-                            name,
-                            flags,
-                            self.node_range(&child),
-                            self.node_range(&child),
-                            self.current_scope,
-                        );
-                    } else if child.kind() == "pair_pattern" {
-                        if let Some(value) = child.child_by_field_name("value") {
-                            self.bind_pattern(value, flags);
-                        }
-                    } else if child.kind() == "rest_pattern" {
-                        let mut rest_cursor = child.walk();
-                        for rest_child in child.children(&mut rest_cursor) {
-                            if rest_child.kind() == "identifier" {
-                                let name = self.node_text(&rest_child);
-                                self.symbol_table.create_symbol(
-                                    name,
-                                    flags,
-                                    self.node_range(&rest_child),
-                                    self.node_range(&rest_child),
-                                    self.current_scope,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            "array_pattern" => {
-                let mut cursor = pattern.walk();
-                for child in pattern.children(&mut cursor) {
-                    if child.kind() != "," && child.kind() != "[" && child.kind() != "]" {
-                        self.bind_pattern(child, flags);
-                    }
-                }
-            }
-            "assignment_pattern" => {
-                if let Some(left) = pattern.child_by_field_name("left") {
-                    self.bind_pattern(left, flags);
+                    self.bind_pattern(child, flags);
                 }
             }
             _ => {}
@@ -480,7 +462,7 @@ impl<'a> Binder<'a> {
                     }
                 }
                 "namespace_import" => {
-                    if let Some(name) = child.child_by_field_name("name") {
+                    if let Some(name) = child.named_child(0) {
                         let name_text = self.node_text(&name);
                         self.symbol_table.create_symbol(
                             name_text,
@@ -498,11 +480,12 @@ impl<'a> Binder<'a> {
 
     fn bind_method_definition(&mut self, node: Node) {
         let name_node = node.child_by_field_name("name");
-        let params_node = node.child_by_field_name("parameters");
         let body_node = node.child_by_field_name("body");
+        // Methods of object literals are not declared in the surrounding scope
+        let is_class_member = node.parent().is_some_and(|p| p.kind() == "class_body");
 
         // Create symbol for the method
-        if let Some(name) = name_node {
+        if let Some(name) = name_node.filter(|_| is_class_member) {
             let name_text = self.node_text(&name);
             let mut flags = SymbolFlags::METHOD;
 
@@ -524,115 +507,84 @@ impl<'a> Binder<'a> {
 
         // Create scope for method body
         if let Some(body) = body_node {
-            let scope_id = self.symbol_table.create_scope(
-                ScopeKind::Function,
-                self.current_scope,
-                self.node_range(&body),
-            );
-
-            let old_scope = self.current_scope;
-            self.current_scope = scope_id;
-
-            // Bind parameters
-            if let Some(params) = params_node {
-                self.bind_parameters(params);
-            }
-
-            // Visit body
-            self.visit_children(body);
-
-            self.current_scope = old_scope;
+            self.bind_function_scope(node, body);
         }
     }
 
-    fn bind_block(&mut self, node: Node) {
-        // Don't create a new scope if parent already created one (function body)
-        if let Some(parent) = node.parent() {
-            match parent.kind() {
-                "function_declaration" | "function" | "arrow_function" | "method_definition" => {
-                    // Parent already created the scope
-                    self.visit_children(node);
-                    return;
-                }
-                _ => {}
-            }
-        }
-
-        let scope_id = self.symbol_table.create_scope(
-            ScopeKind::Block,
-            self.current_scope,
-            self.node_range(&node),
-        );
-
-        let old_scope = self.current_scope;
-        self.current_scope = scope_id;
-
-        self.visit_children(node);
-
-        self.current_scope = old_scope;
-    }
-
-    fn bind_control_flow(&mut self, node: Node) {
-        // For control flow statements, we visit children normally
-        // Block children will create their own scopes
-        self.visit_children(node);
+    fn bind_for_in_statement(&mut self, node: Node) {
+        // Covers for...in and for...of. Without a keyword, `left` is an existing variable
+        let left = node.child_by_field_name("left");
+        let (pattern, flags) = match node.child_by_field_name("kind").map(|k| k.kind()) {
+            Some("var") => (left, SymbolFlags::VARIABLE | SymbolFlags::HOISTED),
+            Some("const") => (left, SymbolFlags::VARIABLE | SymbolFlags::CONST),
+            Some(_) => (left, SymbolFlags::VARIABLE | SymbolFlags::LET),
+            None => (None, SymbolFlags::NONE),
+        };
+        self.in_scope(ScopeKind::ForLoop, node, |b| {
+            b.visit_children_binding(node, pattern, flags)
+        });
     }
 
     fn bind_catch_clause(&mut self, node: Node) {
-        let scope_id = self.symbol_table.create_scope(
-            ScopeKind::Catch,
-            self.current_scope,
-            self.node_range(&node),
-        );
-
-        let old_scope = self.current_scope;
-        self.current_scope = scope_id;
-
-        // Bind the catch parameter
-        if let Some(param) = node.child_by_field_name("parameter") {
-            self.bind_pattern(param, SymbolFlags::PARAMETER);
-        }
-
-        self.visit_children(node);
-
-        self.current_scope = old_scope;
+        let param = node.child_by_field_name("parameter");
+        self.in_scope(ScopeKind::Catch, node, |b| {
+            b.visit_children_binding(node, param, SymbolFlags::PARAMETER)
+        });
     }
 
-    fn bind_identifier_reference(&mut self, node: Node) {
-        // Skip if this identifier is part of a declaration (already handled)
+    fn record_reference(&mut self, node: Node) {
+        let mut is_export = false;
         if let Some(parent) = node.parent() {
-            match parent.kind() {
-                "variable_declarator" => {
-                    if parent.child_by_field_name("name") == Some(node) {
-                        return;
-                    }
+            let is_field = |name| parent.child_by_field_name(name) == Some(node);
+            // These identifiers do not refer to a variable or type in scope
+            let is_other_name = match parent.kind() {
+                "index_signature" | "nested_type_identifier" => is_field("name"),
+                "namespace_export" => true,
+                "export_specifier" => {
+                    let statement = parent.parent().and_then(|clause| clause.parent());
+                    is_field("alias")
+                        || statement.is_some_and(|s| s.child_by_field_name("source").is_some())
                 }
-                "function_declaration"
-                | "class_declaration"
-                | "interface_declaration"
-                | "type_alias_declaration"
-                | "enum_declaration"
-                | "method_definition" => {
-                    if parent.child_by_field_name("name") == Some(node) {
-                        return;
-                    }
-                }
-                "import_specifier"
-                | "shorthand_property_identifier_pattern"
-                | "required_parameter"
-                | "optional_parameter"
-                | "rest_parameter" => {
-                    return;
-                }
-                _ => {}
+                _ => false,
+            };
+            if is_other_name {
+                return;
             }
+            is_export = matches!(parent.kind(), "export_specifier" | "export_statement");
         }
 
-        // This is a reference - try to resolve it
-        let name = self.node_text(&node);
-        if let Some(symbol_id) = self.symbol_table.lookup(&name, self.current_scope) {
-            self.symbol_table
-                .add_reference(symbol_id, self.node_range(&node));
+        let is_type = node.kind() == "type_identifier" || is_type_qualifier(node);
+        self.references.push(Reference {
+            name: self.node_text(&node),
+            range: self.node_range(&node),
+            scope_id: self.current_scope,
+            is_value: !is_type,
+            // `export { A }` can export a type
+            is_type: is_type || is_export,
+        });
+    }
+
+    /// Resolve after the walk, so that uses before a declaration are found too
+    fn resolve_references(&mut self) {
+        for reference in std::mem::take(&mut self.references) {
+            let Reference {
+                name,
+                range,
+                scope_id,
+                is_value,
+                is_type,
+            } = reference;
+            let table = &self.symbol_table;
+            let value = is_value.then(|| table.resolve_value(&name, scope_id));
+            let symbol = value
+                .flatten()
+                .or_else(|| table.resolve_type(&name, scope_id).filter(|_| is_type))
+                .and_then(|id| table.get_symbol(id));
+
+            // A declaration is not a reference to itself
+            if let Some(id) = symbol.filter(|s| s.name_range != range).map(|s| s.id) {
+                self.symbol_table.add_reference(id, range);
+            }
         }
     }
 
@@ -644,12 +596,7 @@ impl<'a> Binder<'a> {
     }
 
     fn node_range(&self, node: &Node) -> Range {
-        let start = node.start_position();
-        let end = node.end_position();
-        Range {
-            start: Position::new(start.row as u32, start.column as u32),
-            end: Position::new(end.row as u32, end.column as u32),
-        }
+        self.columns.range(node)
     }
 
     fn has_child_kind(&self, node: &Node, kind: &str) -> bool {
@@ -657,6 +604,15 @@ impl<'a> Binder<'a> {
         let result = node.children(&mut cursor).any(|c| c.kind() == kind);
         result
     }
+}
+
+/// `A` in the type `A.B.C` names an import, enum or namespace, never a variable
+fn is_type_qualifier(node: Node) -> bool {
+    let mut parent = node.parent();
+    while let Some(nested) = parent.filter(|p| p.kind() == "nested_identifier") {
+        parent = nested.parent();
+    }
+    parent.is_some_and(|p| p.kind() == "nested_type_identifier")
 }
 
 /// Bind a document and return the symbol table
@@ -668,6 +624,7 @@ pub fn bind_document(tree: &Tree, source: &str) -> SymbolTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tower_lsp::lsp_types::Position;
     use tree_sitter::Parser;
 
     fn parse_and_bind(code: &str) -> SymbolTable {
@@ -1012,5 +969,209 @@ mod tests {
     fn test_bind_only_comments() {
         let table = parse_and_bind("// This is a comment");
         assert_eq!(table.root_scope_id(), 0);
+    }
+
+    /// Rename the identifier after the `^` marker to `NEW` and compare the whole text.
+    /// Every renamed place must also lead back to the same symbol
+    fn assert_rename_with(language: tree_sitter::Language, marked: &str, expected: &str) {
+        let offset = marked.find('^').unwrap();
+        let code = marked.replacen('^', "", 1);
+        let mut parser = Parser::new();
+        parser.set_language(&language).unwrap();
+        let tree = parser.parse(&code, None).unwrap();
+        assert!(!tree.root_node().has_error(), "syntax error in {code}");
+        let table = bind_document(&tree, &code);
+
+        let before = &code[..offset];
+        let line = before.matches('\n').count() as u32;
+        let column = (offset - before.rfind('\n').map_or(0, |i| i + 1)) as u32;
+        let id = table.symbol_at_position(Position::new(line, column));
+        let symbol = table.get_symbol(id.expect("no symbol at marker")).unwrap();
+
+        let mut ranges = table.find_references(symbol.id);
+        ranges.sort_by_key(|r| std::cmp::Reverse((r.start.line, r.start.character)));
+        let mut lines: Vec<String> = code.lines().map(String::from).collect();
+        for range in ranges {
+            assert_eq!(table.symbol_at_position(range.start), id, "in {code}");
+            let columns = range.start.character as usize..range.end.character as usize;
+            lines[range.start.line as usize].replace_range(columns, "NEW");
+        }
+        assert_eq!(lines.join("\n"), expected);
+    }
+
+    fn assert_rename(marked: &str, expected: &str) {
+        let language = tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into();
+        assert_rename_with(language, marked, expected);
+    }
+
+    #[test]
+    fn test_references_before_declaration() {
+        assert_rename(
+            "foo();\nfunction ^foo() {}\nfoo();",
+            "NEW();\nfunction NEW() {}\nNEW();",
+        );
+        assert_rename(
+            "function f() { return x; }\nconst ^x = 1;",
+            "function f() { return NEW; }\nconst NEW = 1;",
+        );
+    }
+
+    #[test]
+    fn test_type_references() {
+        assert_rename(
+            "let v: A[];\ninterface ^A {}\nfunction g(p: A, q = v as A): Map<string, A> { return p; }",
+            "let v: NEW[];\ninterface NEW {}\nfunction g(p: NEW, q = v as NEW): Map<string, NEW> { return p; }",
+        );
+        assert_rename(
+            "class ^C {}\nlet v: C = new C();\nclass D extends C {}\nclass E implements C { f: C; }",
+            "class NEW {}\nlet v: NEW = new NEW();\nclass D extends NEW {}\nclass E implements NEW { f: NEW; }",
+        );
+        assert_rename(
+            "type ^A = 1;\ninterface B extends Array<A> { a: A; m(p: A): A }\nexport { A };",
+            "type NEW = 1;\ninterface B extends Array<NEW> { a: NEW; m(p: NEW): NEW }\nexport { NEW };",
+        );
+        assert_rename(
+            "import { ^A } from './a';\nlet v: A = A.x;",
+            "import { NEW } from './a';\nlet v: NEW = NEW.x;",
+        );
+    }
+
+    #[test]
+    fn test_types_and_values_are_separate() {
+        assert_rename(
+            "const ^A = 1;\ntype A = typeof A;\nlet v: A = A;",
+            "const NEW = 1;\ntype A = typeof NEW;\nlet v: A = NEW;",
+        );
+        assert_rename(
+            "const A = 1;\ntype ^A = 2;\nlet v: A = A;\nlet w: NS.A;",
+            "const A = 1;\ntype NEW = 2;\nlet v: NEW = A;\nlet w: NS.A;",
+        );
+        // A variable is not a type
+        assert_rename(
+            "const ^Date = 1;\nlet v: Date;",
+            "const NEW = 1;\nlet v: Date;",
+        );
+    }
+
+    #[test]
+    fn test_type_parameters_shadow_outer_types() {
+        assert_rename(
+            "let v: T;\nfunction f<T>(x: T): T { return x; }\nclass C<T> { a: T; m<U>(u: U): T {} }\ntype ^T = 1;",
+            "let v: NEW;\nfunction f<T>(x: T): T { return x; }\nclass C<T> { a: T; m<U>(u: U): T {} }\ntype NEW = 1;",
+        );
+        assert_rename(
+            "interface I<T> { a: T }\ntype F = <T>(x: T) => T;\ntype M = { [T in Keys]: T };\ntype G<X> = X extends (infer T)[] ? T : 0;\ntype ^T = 1;",
+            "interface I<T> { a: T }\ntype F = <T>(x: T) => T;\ntype M = { [T in Keys]: T };\ntype G<X> = X extends (infer T)[] ? T : 0;\ntype NEW = 1;",
+        );
+        assert_rename(
+            "function f<^T extends object>(x: T): T { return x as T; }\ntype T = 1;",
+            "function f<NEW extends object>(x: NEW): NEW { return x as NEW; }\ntype T = 1;",
+        );
+    }
+
+    #[test]
+    fn test_parameters_shadow_later_declarations() {
+        assert_rename(
+            "a.map(function (x) { return x; });\na.map((x) => x);\na.map(x => x);\nfunction* g(x) { yield x; }\nfunction r(...x) { return x; }\nfunction d({ x = 1 }, [y]) { return x; }\nconst ^x = 1;\nx;",
+            "a.map(function (x) { return x; });\na.map((x) => x);\na.map(x => x);\nfunction* g(x) { yield x; }\nfunction r(...x) { return x; }\nfunction d({ x = 1 }, [y]) { return x; }\nconst NEW = 1;\nNEW;",
+        );
+        assert_rename(
+            "function f(^p, q = p) { return p; }\nconst p = 1;",
+            "function f(NEW, q = NEW) { return NEW; }\nconst p = 1;",
+        );
+    }
+
+    #[test]
+    fn test_javascript_parameters() {
+        assert_rename_with(
+            tree_sitter_javascript::LANGUAGE.into(),
+            "function f({ x }, y = x, ...z) { return x; }\nconst g = ([x]) => x;\nconst ^x = 1;\nx;",
+            "function f({ x }, y = x, ...z) { return x; }\nconst g = ([x]) => x;\nconst NEW = 1;\nNEW;",
+        );
+    }
+
+    #[test]
+    fn test_loops_and_switches_have_own_scope() {
+        assert_rename(
+            "for (let ^i = 0; i < 3; i++) { i; }\nfor (let i = 0; i < 3; i++) { i; }",
+            "for (let NEW = 0; NEW < 3; NEW++) { NEW; }\nfor (let i = 0; i < 3; i++) { i; }",
+        );
+        assert_rename(
+            "for (const x of xs) { x; }\nfor (const [^x] of xs) { x; }\nconst x = 1;",
+            "for (const x of xs) { x; }\nfor (const [NEW] of xs) { NEW; }\nconst x = 1;",
+        );
+        assert_rename(
+            "let ^k;\nfor (k in o) { k; }",
+            "let NEW;\nfor (NEW in o) { NEW; }",
+        );
+        assert_rename(
+            "switch (a) { case 1: const ^x = 1; x; }\nswitch (a) { case 1: const x = 1; x; }",
+            "switch (a) { case 1: const NEW = 1; NEW; }\nswitch (a) { case 1: const x = 1; x; }",
+        );
+        assert_rename(
+            "try {} catch (^e) { e; }\nconst e = 1;",
+            "try {} catch (NEW) { NEW; }\nconst e = 1;",
+        );
+    }
+
+    #[test]
+    fn test_var_is_hoisted_to_function() {
+        assert_rename(
+            "function f() { x; if (a) { var ^x = 1; } for (var x of xs) {} return x; }\nlet x;",
+            "function f() { NEW; if (a) { var NEW = 1; } for (var NEW of xs) {} return NEW; }\nlet x;",
+        );
+    }
+
+    #[test]
+    fn test_repeated_declarations_are_one_symbol() {
+        assert_rename(
+            "function ^f(a: string): void;\nfunction f(a: number): void;\nfunction f(a: any) {}\nf(1);",
+            "function NEW(a: string): void;\nfunction NEW(a: number): void;\nfunction NEW(a: any) {}\nNEW(1);",
+        );
+        assert_rename(
+            "interface ^A { a: A }\ninterface A { b: A }",
+            "interface NEW { a: NEW }\ninterface NEW { b: NEW }",
+        );
+    }
+
+    #[test]
+    fn test_methods_are_not_variables() {
+        assert_rename(
+            "function ^foo() {}\nclass A { a() { foo(); } foo() {} }\nconst o = { foo() {} };\nfoo();",
+            "function NEW() {}\nclass A { a() { NEW(); } foo() {} }\nconst o = { foo() {} };\nNEW();",
+        );
+    }
+
+    #[test]
+    fn test_expression_names_are_local() {
+        assert_rename(
+            "const a = function ^f() { return f; };\nconst b = class f { m() { return f; } };\nfunction f() {}",
+            "const a = function NEW() { return NEW; };\nconst b = class f { m() { return f; } };\nfunction f() {}",
+        );
+        assert_rename(
+            "const b = class ^K { m(): K { return new K(); } };\nclass K {}",
+            "const b = class NEW { m(): NEW { return new NEW(); } };\nclass K {}",
+        );
+    }
+
+    #[test]
+    fn test_other_names_are_not_references() {
+        assert_rename(
+            "const ^x = 1;\nexport { y as x };\nexport { x as z } from './z';\nexport * as x from './w';\ntype F = (x: number) => void;\ntype I = { [x: string]: 1 };\ntype L = [x: string];",
+            "const NEW = 1;\nexport { y as x };\nexport { x as z } from './z';\nexport * as x from './w';\ntype F = (x: number) => void;\ntype I = { [x: string]: 1 };\ntype L = [x: string];",
+        );
+    }
+
+    #[test]
+    fn test_namespace_import_references() {
+        assert_rename(
+            "import * as ^ns from './a';\nns.f();\nlet v: ns.T;",
+            "import * as NEW from './a';\nNEW.f();\nlet v: NEW.T;",
+        );
+        // A variable with the same name does not shadow the import in a type
+        assert_rename(
+            "import * as ^ns from './a';\nfunction f() { const ns: ns.T | ns.a.U = 1; return ns; }",
+            "import * as NEW from './a';\nfunction f() { const ns: NEW.T | NEW.a.U = 1; return ns; }",
+        );
     }
 }
