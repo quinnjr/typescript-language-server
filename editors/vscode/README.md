@@ -32,7 +32,7 @@ A VSCode extension that provides TypeScript and JavaScript language support usin
 
 ### Prerequisites
 
-- Node.js 18+
+- Node.js 22+
 - pnpm
 - Rust toolchain (for building the server)
 
