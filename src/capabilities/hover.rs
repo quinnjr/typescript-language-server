@@ -1,15 +1,14 @@
-use tower_lsp::lsp_types::{Hover, HoverContents, MarkupContent, MarkupKind, Position, Range};
+use tower_lsp::lsp_types::{Hover, HoverContents, MarkupContent, MarkupKind, Position};
 use tree_sitter::Tree;
+
+use crate::position::{Utf16Columns, point_at};
 
 /// Get hover information for a position in the document
 pub fn get_hover(tree: &Tree, source: &str, position: Position) -> Option<Hover> {
     let root = tree.root_node();
 
     // Find the node at the given position
-    let point = tree_sitter::Point {
-        row: position.line as usize,
-        column: position.character as usize,
-    };
+    let point = point_at(source, position);
 
     let node = root.descendant_for_point_range(point, point)?;
 
@@ -43,16 +42,7 @@ pub fn get_hover(tree: &Tree, source: &str, position: Position) -> Option<Hover>
     content.push_str("\n\n---\n\n");
     content.push_str(&format!("*Node: {} → {}*", parent_kind, node_kind));
 
-    let range = Range {
-        start: Position::new(
-            node.start_position().row as u32,
-            node.start_position().column as u32,
-        ),
-        end: Position::new(
-            node.end_position().row as u32,
-            node.end_position().column as u32,
-        ),
-    };
+    let range = Utf16Columns::new(source).range(&node);
 
     Some(Hover {
         contents: HoverContents::Markup(MarkupContent {

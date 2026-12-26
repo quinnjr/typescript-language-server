@@ -217,7 +217,7 @@ impl LanguageServer for Backend {
 
         let ranges = if let Some(doc) = self.document_manager.get(uri) {
             if let Some(ref tree) = doc.tree {
-                selection_range::get_selection_ranges(tree, positions)
+                selection_range::get_selection_ranges(tree, &doc.content, positions)
             } else {
                 Vec::new()
             }
@@ -300,8 +300,12 @@ impl LanguageServer for Backend {
         let new_name = &params.new_name;
 
         let result = if let Some(doc) = self.document_manager.get(uri) {
-            if let Some(ref symbol_table) = doc.symbol_table {
-                rename::rename_symbol(symbol_table, &doc.content, position, new_name, uri)
+            if let Some(ref tree) = doc.tree {
+                if let Some(ref symbol_table) = doc.symbol_table {
+                    rename::rename_symbol(tree, &doc.content, symbol_table, position, new_name, uri)
+                } else {
+                    None
+                }
             } else {
                 None
             }

@@ -1,9 +1,10 @@
 use tower_lsp::lsp_types::{
     ParameterInformation, ParameterLabel, Position, SignatureHelp, SignatureInformation,
 };
-use tree_sitter::{Node, Tree};
+use tree_sitter::{Node, Point, Tree};
 
 use crate::analysis::{SymbolFlags, SymbolTable};
+use crate::position::point_at;
 
 /// Get signature help at a position
 pub fn get_signature_help(
@@ -14,10 +15,7 @@ pub fn get_signature_help(
 ) -> Option<SignatureHelp> {
     let root = tree.root_node();
 
-    let point = tree_sitter::Point {
-        row: position.line as usize,
-        column: position.character as usize,
-    };
+    let point = point_at(source, position);
 
     // Find the call expression at or containing the position
     let node = root.descendant_for_point_range(point, point)?;
@@ -33,7 +31,7 @@ pub fn get_signature_help(
     if let Some(help) = get_builtin_signature_help(function_name) {
         // Determine active parameter
         let args_node = call_node.child_by_field_name("arguments")?;
-        let active_param = count_args_before_position(&args_node, position);
+        let active_param = count_args_before_position(&args_node, point);
 
         return Some(SignatureHelp {
             signatures: vec![help],
@@ -56,7 +54,7 @@ pub fn get_signature_help(
                 .intersects(SymbolFlags::FUNCTION | SymbolFlags::METHOD)
             {
                 let args_node = call_node.child_by_field_name("arguments")?;
-                let active_param = count_args_before_position(&args_node, position);
+                let active_param = count_args_before_position(&args_node, point);
 
                 return Some(SignatureHelp {
                     signatures: vec![SignatureInformation {
@@ -91,7 +89,7 @@ fn find_call_expression<'a>(node: &'a Node<'a>) -> Option<Node<'a>> {
 }
 
 /// Count arguments before the cursor position
-fn count_args_before_position(args_node: &Node, position: Position) -> usize {
+fn count_args_before_position(args_node: &Node, point: Point) -> usize {
     let mut count = 0;
     let mut cursor = args_node.walk();
 
@@ -101,15 +99,9 @@ fn count_args_before_position(args_node: &Node, position: Position) -> usize {
             continue;
         }
 
-        if child.kind() == "," {
-            // Check if comma is before position
-            let comma_pos = child.start_position();
-            if comma_pos.row < position.line as usize
-                || (comma_pos.row == position.line as usize
-                    && comma_pos.column < position.character as usize)
-            {
-                count += 1;
-            }
+        // Check if comma is before position
+        if child.kind() == "," && child.start_position() < point {
+            count += 1;
         }
     }
 
@@ -529,7 +521,7 @@ mod tests {
         let call = root.child(0).unwrap().child(0).unwrap();
         if call.kind() == "call_expression" {
             let args = call.child_by_field_name("arguments").unwrap();
-            let count = count_args_before_position(&args, Position::new(0, 4));
+            let count = count_args_before_position(&args, Point::new(0, 4));
             assert_eq!(count, 0);
         }
     }
@@ -544,7 +536,7 @@ mod tests {
         if call.kind() == "call_expression" {
             let args = call.child_by_field_name("arguments").unwrap();
             // Position after the comma
-            let count = count_args_before_position(&args, Position::new(0, 7));
+            let count = count_args_before_position(&args, Point::new(0, 7));
             assert_eq!(count, 1);
         }
     }

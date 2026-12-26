@@ -1,17 +1,25 @@
-use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, Position, Range};
+use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity};
 use tree_sitter::Tree;
+
+use crate::position::Utf16Columns;
 
 /// Extract syntax error diagnostics from a parsed tree
 pub fn get_syntax_diagnostics(tree: &Tree, source: &str) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
-    collect_errors(tree.root_node(), source, &mut diagnostics);
+    let columns = Utf16Columns::new(source);
+    collect_errors(tree.root_node(), source, &columns, &mut diagnostics);
     diagnostics
 }
 
-fn collect_errors(node: tree_sitter::Node, source: &str, diagnostics: &mut Vec<Diagnostic>) {
+fn collect_errors(
+    node: tree_sitter::Node,
+    source: &str,
+    columns: &Utf16Columns,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     // Check if this node is an error or missing node
     if node.is_error() {
-        let range = node_to_range(&node);
+        let range = columns.range(&node);
         let text = node.utf8_text(source.as_bytes()).unwrap_or("unknown");
 
         diagnostics.push(Diagnostic {
@@ -29,7 +37,7 @@ fn collect_errors(node: tree_sitter::Node, source: &str, diagnostics: &mut Vec<D
             data: None,
         });
     } else if node.is_missing() {
-        let range = node_to_range(&node);
+        let range = columns.range(&node);
 
         diagnostics.push(Diagnostic {
             range,
@@ -47,16 +55,7 @@ fn collect_errors(node: tree_sitter::Node, source: &str, diagnostics: &mut Vec<D
     // Recurse into children
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_errors(child, source, diagnostics);
-    }
-}
-
-fn node_to_range(node: &tree_sitter::Node) -> Range {
-    let start = node.start_position();
-    let end = node.end_position();
-    Range {
-        start: Position::new(start.row as u32, start.column as u32),
-        end: Position::new(end.row as u32, end.column as u32),
+        collect_errors(child, source, columns, diagnostics);
     }
 }
 

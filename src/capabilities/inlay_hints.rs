@@ -1,7 +1,8 @@
-use tower_lsp::lsp_types::{InlayHint, InlayHintKind, InlayHintLabel, Position, Range};
+use tower_lsp::lsp_types::{InlayHint, InlayHintKind, InlayHintLabel, Range};
 use tree_sitter::{Node, Tree};
 
 use crate::analysis::SymbolTable;
+use crate::position::Utf16Columns;
 
 /// Get inlay hints for a document range
 pub fn get_inlay_hints(
@@ -13,7 +14,8 @@ pub fn get_inlay_hints(
     let mut hints = Vec::new();
 
     let root = tree.root_node();
-    collect_inlay_hints(root, source, symbol_table, range, &mut hints);
+    let columns = Utf16Columns::new(source);
+    collect_inlay_hints(root, source, symbol_table, &columns, range, &mut hints);
 
     hints
 }
@@ -22,18 +24,13 @@ fn collect_inlay_hints(
     node: Node,
     source: &str,
     symbol_table: &SymbolTable,
+    columns: &Utf16Columns,
     range: Range,
     hints: &mut Vec<InlayHint>,
 ) {
     // Check if node is within range
-    let node_start = Position::new(
-        node.start_position().row as u32,
-        node.start_position().column as u32,
-    );
-    let node_end = Position::new(
-        node.end_position().row as u32,
-        node.end_position().column as u32,
-    );
+    let node_start = columns.position(node.start_position());
+    let node_end = columns.position(node.end_position());
 
     if node_end.line < range.start.line || node_start.line > range.end.line {
         return;
@@ -42,25 +39,25 @@ fn collect_inlay_hints(
     match node.kind() {
         // Variable declarations without type annotations
         "variable_declarator" => {
-            if let Some(hint) = get_variable_type_hint(&node, source, symbol_table) {
+            if let Some(hint) = get_variable_type_hint(&node, source, symbol_table, columns) {
                 hints.push(hint);
             }
         }
         // Function parameters without type annotations
         "required_parameter" | "optional_parameter" => {
-            if let Some(hint) = get_parameter_type_hint(&node, source) {
+            if let Some(hint) = get_parameter_type_hint(&node, columns) {
                 hints.push(hint);
             }
         }
         // Function return type hints
         "function_declaration" | "arrow_function" | "method_definition" => {
-            if let Some(hint) = get_return_type_hint(&node, source) {
+            if let Some(hint) = get_return_type_hint(&node, columns) {
                 hints.push(hint);
             }
         }
         // Call expression parameter name hints
         "call_expression" => {
-            hints.extend(get_call_parameter_hints(&node, source));
+            hints.extend(get_call_parameter_hints(&node, source, columns));
         }
         _ => {}
     }
@@ -68,7 +65,7 @@ fn collect_inlay_hints(
     // Recurse into children
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_inlay_hints(child, source, symbol_table, range, hints);
+        collect_inlay_hints(child, source, symbol_table, columns, range, hints);
     }
 }
 
@@ -77,6 +74,7 @@ fn get_variable_type_hint(
     node: &Node,
     source: &str,
     symbol_table: &SymbolTable,
+    columns: &Utf16Columns,
 ) -> Option<InlayHint> {
     // Check if there's already a type annotation
     if node.child_by_field_name("type").is_some() {
@@ -101,10 +99,7 @@ fn get_variable_type_hint(
     }
 
     // Position after the variable name
-    let position = Position::new(
-        name_node.end_position().row as u32,
-        name_node.end_position().column as u32,
-    );
+    let position = columns.position(name_node.end_position());
 
     Some(InlayHint {
         position,
@@ -222,7 +217,7 @@ fn infer_type_from_node(node: &Node, source: &str, _symbol_table: &SymbolTable) 
 }
 
 /// Get type hint for a parameter
-fn get_parameter_type_hint(node: &Node, _source: &str) -> Option<InlayHint> {
+fn get_parameter_type_hint(node: &Node, columns: &Utf16Columns) -> Option<InlayHint> {
     // Check if there's already a type annotation
     if node.child_by_field_name("type").is_some() {
         return None;
@@ -232,10 +227,7 @@ fn get_parameter_type_hint(node: &Node, _source: &str) -> Option<InlayHint> {
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         if child.kind() == "identifier" {
-            let position = Position::new(
-                child.end_position().row as u32,
-                child.end_position().column as u32,
-            );
+            let position = columns.position(child.end_position());
 
             // For now, just show "any" hint for untyped parameters
             return Some(InlayHint {
@@ -257,7 +249,7 @@ fn get_parameter_type_hint(node: &Node, _source: &str) -> Option<InlayHint> {
 }
 
 /// Get return type hint for a function
-fn get_return_type_hint(node: &Node, _source: &str) -> Option<InlayHint> {
+fn get_return_type_hint(node: &Node, columns: &Utf16Columns) -> Option<InlayHint> {
     // Check if there's already a return type annotation
     if node.child_by_field_name("return_type").is_some() {
         return None;
@@ -266,10 +258,7 @@ fn get_return_type_hint(node: &Node, _source: &str) -> Option<InlayHint> {
     // Find the parameters node to place hint after
     let params = node.child_by_field_name("parameters")?;
 
-    let position = Position::new(
-        params.end_position().row as u32,
-        params.end_position().column as u32,
-    );
+    let position = columns.position(params.end_position());
 
     // For now, show a generic hint
     // A full implementation would analyze the return statements
@@ -288,7 +277,7 @@ fn get_return_type_hint(node: &Node, _source: &str) -> Option<InlayHint> {
 }
 
 /// Get parameter name hints for call expressions
-fn get_call_parameter_hints(node: &Node, source: &str) -> Vec<InlayHint> {
+fn get_call_parameter_hints(node: &Node, source: &str, columns: &Utf16Columns) -> Vec<InlayHint> {
     let mut hints = Vec::new();
 
     // Get the function being called
@@ -330,10 +319,7 @@ fn get_call_parameter_hints(node: &Node, source: &str) -> Vec<InlayHint> {
 
             // Skip if argument name matches parameter name
             if !arg_text.contains(param_name) {
-                let position = Position::new(
-                    child.start_position().row as u32,
-                    child.start_position().column as u32,
-                );
+                let position = columns.position(child.start_position());
 
                 hints.push(InlayHint {
                     position,
@@ -379,6 +365,7 @@ fn get_known_function_params(function_name: &str) -> Vec<&'static str> {
 mod tests {
     use super::*;
     use crate::parser::{SourceLanguage, SourceParser};
+    use tower_lsp::lsp_types::Position;
 
     fn parse_code(code: &str) -> Tree {
         let mut parser = SourceParser::new(SourceLanguage::TypeScript);
