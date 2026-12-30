@@ -1184,7 +1184,7 @@ dependencies = [
 
 [[package]]
 name = "typescript-language-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bitflags 2.13.2",
  "criterion",
