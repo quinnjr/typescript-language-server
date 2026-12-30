@@ -16,10 +16,12 @@ import {
 } from "./server-download.mjs";
 
 let client: LanguageClient | undefined;
-let outputChannel: vscode.OutputChannel;
+let outputChannel: vscode.LogOutputChannel;
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
-  outputChannel = vscode.window.createOutputChannel("TypeScript/JavaScript LSP (Rust)");
+  outputChannel = vscode.window.createOutputChannel("TypeScript/JavaScript LSP (Rust)", {
+    log: true,
+  });
   context.subscriptions.push(outputChannel);
 
   // Register commands

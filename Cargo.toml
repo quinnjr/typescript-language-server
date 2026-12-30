@@ -1,6 +1,6 @@
 [package]
 name = "typescript-language-server"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 authors = ["Joseph R. Quinn"]
 description = "A high-performance TypeScript and JavaScript language server implemented in Rust"
@@ -15,7 +15,7 @@ rust-version = "1.85"
 
 [dependencies]
 tower-lsp = "0.20"
-tree-sitter = "0.25"
+tree-sitter = "0.27"
 tree-sitter-typescript = "0.23"
 tree-sitter-javascript = "0.25"
 tokio = { version = "1", features = ["full"] }
@@ -25,7 +25,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [dev-dependencies]
-criterion = { version = "0.7", features = ["html_reports"] }
+criterion = { version = "0.8", features = ["html_reports"] }
 tempfile = "3"
 tokio-test = "0.4"
 
