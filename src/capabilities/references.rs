@@ -16,11 +16,8 @@ pub fn get_references(
         None => return Vec::new(),
     };
 
-    // Find the scope at this position
-    let scope_id = symbol_table.scope_at_position(position);
-
     // Look up the symbol
-    let symbol_id = match symbol_table.lookup(&identifier, scope_id) {
+    let symbol_id = match symbol_table.symbol_for_identifier(&identifier, position) {
         Some(id) => id,
         None => return Vec::new(),
     };

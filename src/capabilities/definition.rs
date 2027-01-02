@@ -12,11 +12,8 @@ pub fn get_definition(
     // First, find what identifier is at the position
     let identifier = find_identifier_at_position(source, position)?;
 
-    // Find the scope at this position
-    let scope_id = symbol_table.scope_at_position(position);
-
     // Look up the symbol
-    let symbol_id = symbol_table.lookup(&identifier, scope_id)?;
+    let symbol_id = symbol_table.symbol_for_identifier(&identifier, position)?;
     let symbol = symbol_table.get_symbol(symbol_id)?;
 
     // Return the definition location
