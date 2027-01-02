@@ -163,6 +163,39 @@ impl SymbolTable {
         None
     }
 
+    /// The given scope followed by its parents
+    fn scope_chain(&self, scope_id: u32) -> impl Iterator<Item = &Scope> {
+        std::iter::successors(self.scopes.get(&scope_id), |scope| {
+            scope.parent.and_then(|id| self.scopes.get(&id))
+        })
+    }
+
+    /// Resolve an identifier used as a value. Class members need `this.`, so they do not match
+    pub fn resolve_value(&self, name: &str, scope_id: u32) -> Option<SymbolId> {
+        self.scope_chain(scope_id)
+            .filter(|scope| scope.kind != ScopeKind::Class)
+            .find_map(|scope| scope.lookup_local(name))
+    }
+
+    /// Resolve an identifier used as a type. Classes, enums and imports can be types too
+    pub fn resolve_type(&self, name: &str, scope_id: u32) -> Option<SymbolId> {
+        let value_types = SymbolFlags::CLASS | SymbolFlags::ENUM | SymbolFlags::IMPORT;
+        self.scope_chain(scope_id).find_map(|scope| {
+            scope.lookup_type_local(name).or_else(|| {
+                scope
+                    .lookup_local(name)
+                    .filter(|id| self.symbols[id].flags.intersects(value_types))
+            })
+        })
+    }
+
+    /// The scope that a `var` declared in the given scope belongs to
+    pub fn hoist_scope(&self, scope_id: u32) -> u32 {
+        self.scope_chain(scope_id)
+            .find(|scope| !scope.allows_var_hoisting())
+            .map_or(self.root_scope_id, |scope| scope.id)
+    }
+
     /// Find the innermost scope containing a position
     pub fn scope_at_position(&self, pos: Position) -> u32 {
         self.find_scope_at_position(self.root_scope_id, pos)
@@ -188,14 +221,22 @@ impl SymbolTable {
         self.root_scope_id
     }
 
-    /// Find symbol at a specific position
+    /// Find the symbol that is declared or referenced at a specific position
     pub fn symbol_at_position(&self, pos: Position) -> Option<SymbolId> {
-        for symbol in self.symbols.values() {
-            if symbol.name_range.start <= pos && pos <= symbol.name_range.end {
-                return Some(symbol.id);
-            }
-        }
-        None
+        let contains = |range: &Range| range.start <= pos && pos <= range.end;
+        // References first: a repeated declaration is a reference to the last one
+        self.symbols
+            .values()
+            .find(|symbol| symbol.references.iter().any(contains))
+            .or_else(|| self.symbols.values().find(|s| contains(&s.name_range)))
+            .map(|symbol| symbol.id)
+    }
+
+    /// Find the symbol that the identifier `name` at a position refers to
+    pub fn symbol_for_identifier(&self, name: &str, pos: Position) -> Option<SymbolId> {
+        self.symbol_at_position(pos)
+            .filter(|id| self.symbols[id].name == name)
+            .or_else(|| self.lookup(name, self.scope_at_position(pos)))
     }
 
     /// Get all symbols in the table
