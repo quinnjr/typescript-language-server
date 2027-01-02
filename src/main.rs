@@ -2,6 +2,7 @@ mod analysis;
 mod capabilities;
 mod document;
 mod parser;
+mod position;
 mod project;
 mod resolution;
 mod server;

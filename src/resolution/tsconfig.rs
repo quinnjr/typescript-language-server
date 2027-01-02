@@ -71,8 +71,11 @@ pub struct ProjectReference {
 
 impl TsConfig {
     /// Load a tsconfig.json file
-    #[allow(dead_code)] // Reserved for project system integration
     pub fn load(path: &Path) -> Result<Self, TsConfigError> {
+        Self::load_chain(path, 0)
+    }
+
+    fn load_chain(path: &Path, depth: usize) -> Result<Self, TsConfigError> {
         let content =
             std::fs::read_to_string(path).map_err(|e| TsConfigError::IoError(e.to_string()))?;
 
@@ -94,8 +97,9 @@ impl TsConfig {
                 extends_path
             };
 
-            if extends_path.exists() {
-                let base_config = Self::load(&extends_path)?;
+            // The limit stops configs that extend each other in a circle
+            if depth < 32 && extends_path.exists() {
+                let base_config = Self::load_chain(&extends_path, depth + 1)?;
                 return Ok(config.merge_with_base(base_config));
             }
         }
@@ -255,6 +259,18 @@ fn remove_json_comments(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_circular_extends_ends() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tsconfig.json");
+        std::fs::write(
+            &path,
+            r#"{ "extends": "./tsconfig.json", "files": ["a.ts"] }"#,
+        )
+        .unwrap();
+        assert_eq!(TsConfig::load(&path).unwrap().files.unwrap(), ["a.ts"]);
+    }
 
     #[test]
     fn test_remove_json_comments_line() {
