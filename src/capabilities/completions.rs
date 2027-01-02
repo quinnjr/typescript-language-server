@@ -5,6 +5,7 @@ use tower_lsp::lsp_types::{
 use tree_sitter::{Node, Tree};
 
 use crate::analysis::{SymbolFlags, SymbolTable};
+use crate::position::{byte_column, point_at};
 
 /// Get completions for a position in the document
 pub fn get_completions(
@@ -73,10 +74,7 @@ enum CompletionContext {
 fn get_completion_context(tree: &Tree, source: &str, position: Position) -> CompletionContext {
     let root = tree.root_node();
 
-    let point = tree_sitter::Point {
-        row: position.line as usize,
-        column: position.character as usize,
-    };
+    let point = point_at(source, position);
 
     // Find the node at position
     if let Some(node) = root.descendant_for_point_range(point, point) {
@@ -114,24 +112,17 @@ fn get_completion_context(tree: &Tree, source: &str, position: Position) -> Comp
         }
 
         // Check if right after a dot
-        if position.character > 0 {
-            let lines: Vec<&str> = source.lines().collect();
-            if let Some(line) = lines.get(position.line as usize) {
-                let chars: Vec<char> = line.chars().collect();
-                if position.character as usize > 0 {
-                    if let Some('.') = chars.get(position.character as usize - 1) {
-                        // Find what's before the dot
-                        let before_dot = &line[..position.character as usize - 1];
-                        let object_name = before_dot
-                            .split_whitespace()
-                            .last()
-                            .unwrap_or("")
-                            .to_string();
-                        if !object_name.is_empty() {
-                            return CompletionContext::MemberAccess(object_name);
-                        }
-                    }
-                }
+        let line = source.lines().nth(position.line as usize).unwrap_or("");
+        let before_cursor = &line[..byte_column(line, position.character)];
+        if let Some(before_dot) = before_cursor.strip_suffix('.') {
+            // Find what's before the dot
+            let object_name = before_dot
+                .split_whitespace()
+                .last()
+                .unwrap_or("")
+                .to_string();
+            if !object_name.is_empty() {
+                return CompletionContext::MemberAccess(object_name);
             }
         }
     }

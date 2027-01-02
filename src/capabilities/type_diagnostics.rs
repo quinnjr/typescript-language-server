@@ -3,12 +3,11 @@
 
 #![allow(dead_code)]
 
-use tower_lsp::lsp_types::{
-    Diagnostic, DiagnosticSeverity, DiagnosticTag, NumberOrString, Position, Range,
-};
+use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, DiagnosticTag, NumberOrString, Range};
 use tree_sitter::{Node, Tree};
 
 use crate::analysis::{SymbolFlags, SymbolTable};
+use crate::position::Utf16Columns;
 
 /// Diagnostic codes for type errors
 /// These match TypeScript's error codes for compatibility
@@ -79,16 +78,17 @@ pub fn get_type_diagnostics(
     source: &str,
     symbol_table: &SymbolTable,
 ) -> Vec<Diagnostic> {
+    let columns = Utf16Columns::new(source);
     let mut diagnostics = Vec::new();
 
     // Check for undefined variables
-    check_undefined_references(tree, source, symbol_table, &mut diagnostics);
+    check_undefined_references(tree, source, symbol_table, &columns, &mut diagnostics);
 
     // Check for unused variables
     check_unused_variables(symbol_table, &mut diagnostics);
 
     // Check for const reassignment
-    check_const_reassignment(tree, source, symbol_table, &mut diagnostics);
+    check_const_reassignment(tree, source, symbol_table, &columns, &mut diagnostics);
 
     diagnostics
 }
@@ -98,16 +98,18 @@ fn check_undefined_references(
     tree: &Tree,
     source: &str,
     symbol_table: &SymbolTable,
+    columns: &Utf16Columns,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     let root = tree.root_node();
-    check_node_references(root, source, symbol_table, diagnostics);
+    check_node_references(root, source, symbol_table, columns, diagnostics);
 }
 
 fn check_node_references(
     node: Node,
     source: &str,
     symbol_table: &SymbolTable,
+    columns: &Utf16Columns,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     // Check identifiers that are references (not declarations)
@@ -118,10 +120,7 @@ fn check_node_references(
         if is_builtin_global(name) {
             // Continue to children
         } else {
-            let position = Position::new(
-                node.start_position().row as u32,
-                node.start_position().column as u32,
-            );
+            let position = columns.position(node.start_position());
             let scope_id = symbol_table.scope_at_position(position);
 
             // Check if the symbol exists
@@ -129,14 +128,8 @@ fn check_node_references(
                 && symbol_table.lookup_type(name, scope_id).is_none()
             {
                 let range = Range {
-                    start: Position::new(
-                        node.start_position().row as u32,
-                        node.start_position().column as u32,
-                    ),
-                    end: Position::new(
-                        node.end_position().row as u32,
-                        node.end_position().column as u32,
-                    ),
+                    start: columns.position(node.start_position()),
+                    end: columns.position(node.end_position()),
                 };
 
                 diagnostics.push(Diagnostic {
@@ -159,7 +152,7 @@ fn check_node_references(
     // Recurse into children
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        check_node_references(child, source, symbol_table, diagnostics);
+        check_node_references(child, source, symbol_table, columns, diagnostics);
     }
 }
 
@@ -243,16 +236,18 @@ fn check_const_reassignment(
     tree: &Tree,
     source: &str,
     symbol_table: &SymbolTable,
+    columns: &Utf16Columns,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     let root = tree.root_node();
-    check_assignments(root, source, symbol_table, diagnostics);
+    check_assignments(root, source, symbol_table, columns, diagnostics);
 }
 
 fn check_assignments(
     node: Node,
     source: &str,
     symbol_table: &SymbolTable,
+    columns: &Utf16Columns,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     // Check assignment expressions
@@ -260,24 +255,15 @@ fn check_assignments(
         if let Some(left) = node.child_by_field_name("left") {
             if left.kind() == "identifier" {
                 let name = left.utf8_text(source.as_bytes()).unwrap_or("");
-                let position = Position::new(
-                    left.start_position().row as u32,
-                    left.start_position().column as u32,
-                );
+                let position = columns.position(left.start_position());
                 let scope_id = symbol_table.scope_at_position(position);
 
                 if let Some(symbol_id) = symbol_table.lookup(name, scope_id) {
                     if let Some(symbol) = symbol_table.get_symbol(symbol_id) {
                         if symbol.flags.contains(SymbolFlags::CONST) {
                             let range = Range {
-                                start: Position::new(
-                                    left.start_position().row as u32,
-                                    left.start_position().column as u32,
-                                ),
-                                end: Position::new(
-                                    left.end_position().row as u32,
-                                    left.end_position().column as u32,
-                                ),
+                                start: columns.position(left.start_position()),
+                                end: columns.position(left.end_position()),
                             };
 
                             diagnostics.push(Diagnostic {
@@ -306,24 +292,15 @@ fn check_assignments(
         for child in node.children(&mut cursor) {
             if child.kind() == "identifier" {
                 let name = child.utf8_text(source.as_bytes()).unwrap_or("");
-                let position = Position::new(
-                    child.start_position().row as u32,
-                    child.start_position().column as u32,
-                );
+                let position = columns.position(child.start_position());
                 let scope_id = symbol_table.scope_at_position(position);
 
                 if let Some(symbol_id) = symbol_table.lookup(name, scope_id) {
                     if let Some(symbol) = symbol_table.get_symbol(symbol_id) {
                         if symbol.flags.contains(SymbolFlags::CONST) {
                             let range = Range {
-                                start: Position::new(
-                                    child.start_position().row as u32,
-                                    child.start_position().column as u32,
-                                ),
-                                end: Position::new(
-                                    child.end_position().row as u32,
-                                    child.end_position().column as u32,
-                                ),
+                                start: columns.position(child.start_position()),
+                                end: columns.position(child.end_position()),
                             };
 
                             diagnostics.push(Diagnostic {
@@ -349,7 +326,7 @@ fn check_assignments(
     // Recurse into children
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        check_assignments(child, source, symbol_table, diagnostics);
+        check_assignments(child, source, symbol_table, columns, diagnostics);
     }
 }
 

@@ -5,6 +5,7 @@ use tower_lsp::lsp_types::{
 };
 
 use crate::analysis::SymbolTable;
+use crate::position::{byte_column, utf16_len};
 
 /// Get code actions for a range and its diagnostics
 pub fn get_code_actions(
@@ -188,21 +189,21 @@ fn get_text_in_range(source: &str, range: Range) -> String {
 
         if line_num == range.start.line && line_num == range.end.line {
             // Single line selection
-            let start = range.start.character as usize;
-            let end = range.end.character as usize;
+            let start = byte_column(line, range.start.character);
+            let end = byte_column(line, range.end.character);
             if start < line.len() && end <= line.len() {
                 result.push_str(&line[start..end]);
             }
         } else if line_num == range.start.line {
             // First line of multi-line selection
-            let start = range.start.character as usize;
+            let start = byte_column(line, range.start.character);
             if start < line.len() {
                 result.push_str(&line[start..]);
                 result.push('\n');
             }
         } else if line_num == range.end.line {
             // Last line of multi-line selection
-            let end = range.end.character as usize;
+            let end = byte_column(line, range.end.character);
             if end <= line.len() {
                 result.push_str(&line[..end]);
             }
@@ -324,13 +325,13 @@ fn create_change_to_let_action(uri: &Url, source: &str, range: &Range) -> CodeAc
 
     if line_idx < lines.len() {
         let line = lines[line_idx];
-        if let Some(const_pos) = line.find("const ") {
+        if let Some(const_pos) = line.find("const ").map(|i| utf16_len(&line[..i])) {
             changes.insert(
                 uri.clone(),
                 vec![TextEdit {
                     range: Range {
-                        start: Position::new(range.start.line, const_pos as u32),
-                        end: Position::new(range.start.line, const_pos as u32 + 5),
+                        start: Position::new(range.start.line, const_pos),
+                        end: Position::new(range.start.line, const_pos + 5),
                     },
                     new_text: "let".to_string(),
                 }],

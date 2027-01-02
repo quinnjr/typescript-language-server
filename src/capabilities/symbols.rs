@@ -1,29 +1,31 @@
-use tower_lsp::lsp_types::{DocumentSymbol, Position, Range, SymbolKind};
+use tower_lsp::lsp_types::{DocumentSymbol, SymbolKind};
 use tree_sitter::{Node, Tree};
+
+use crate::position::Utf16Columns;
 
 /// Extract document symbols from a parsed tree
 pub fn get_document_symbols(tree: &Tree, source: &str) -> Vec<DocumentSymbol> {
     let root = tree.root_node();
-    extract_symbols(&root, source)
+    extract_symbols(&root, source, &Utf16Columns::new(source))
 }
 
-fn extract_symbols(node: &Node, source: &str) -> Vec<DocumentSymbol> {
+fn extract_symbols(node: &Node, source: &str, columns: &Utf16Columns) -> Vec<DocumentSymbol> {
     let mut symbols = Vec::new();
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        if let Some(symbol) = node_to_symbol(&child, source) {
+        if let Some(symbol) = node_to_symbol(&child, source, columns) {
             symbols.push(symbol);
         } else {
             // Recursively search for symbols in non-symbol nodes
-            symbols.extend(extract_symbols(&child, source));
+            symbols.extend(extract_symbols(&child, source, columns));
         }
     }
 
     symbols
 }
 
-fn node_to_symbol(node: &Node, source: &str) -> Option<DocumentSymbol> {
+fn node_to_symbol(node: &Node, source: &str, columns: &Utf16Columns) -> Option<DocumentSymbol> {
     let kind = node.kind();
 
     let (name, symbol_kind, detail) = match kind {
@@ -61,13 +63,13 @@ fn node_to_symbol(node: &Node, source: &str) -> Option<DocumentSymbol> {
         }
         "lexical_declaration" | "variable_declaration" => {
             // Handle const/let/var declarations
-            return extract_variable_symbols(node, source);
+            return extract_variable_symbols(node, source, columns);
         }
         "export_statement" => {
             // Look inside export statements for declarations
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
-                if let Some(sym) = node_to_symbol(&child, source) {
+                if let Some(sym) = node_to_symbol(&child, source, columns) {
                     return Some(sym);
                 }
             }
@@ -76,11 +78,11 @@ fn node_to_symbol(node: &Node, source: &str) -> Option<DocumentSymbol> {
         _ => return None,
     };
 
-    let range = node_range(node);
+    let range = columns.range(node);
     let selection_range = range;
 
     // Get children symbols
-    let children = extract_symbols(node, source);
+    let children = extract_symbols(node, source, columns);
     let children = if children.is_empty() {
         None
     } else {
@@ -100,7 +102,11 @@ fn node_to_symbol(node: &Node, source: &str) -> Option<DocumentSymbol> {
     })
 }
 
-fn extract_variable_symbols(node: &Node, source: &str) -> Option<DocumentSymbol> {
+fn extract_variable_symbols(
+    node: &Node,
+    source: &str,
+    columns: &Utf16Columns,
+) -> Option<DocumentSymbol> {
     // Find the first variable declarator
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
@@ -118,7 +124,7 @@ fn extract_variable_symbols(node: &Node, source: &str) -> Option<DocumentSymbol>
                 SymbolKind::VARIABLE
             };
 
-            let range = node_range(node);
+            let range = columns.range(node);
 
             #[allow(deprecated)]
             return Some(DocumentSymbol {
@@ -139,15 +145,6 @@ fn extract_variable_symbols(node: &Node, source: &str) -> Option<DocumentSymbol>
 fn get_child_by_field(node: &Node, field: &str, source: &str) -> Option<String> {
     let child = node.child_by_field_name(field)?;
     Some(child.utf8_text(source.as_bytes()).ok()?.to_string())
-}
-
-fn node_range(node: &Node) -> Range {
-    let start = node.start_position();
-    let end = node.end_position();
-    Range {
-        start: Position::new(start.row as u32, start.column as u32),
-        end: Position::new(end.row as u32, end.column as u32),
-    }
 }
 
 #[cfg(test)]

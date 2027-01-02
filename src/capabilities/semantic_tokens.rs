@@ -3,6 +3,8 @@ use tower_lsp::lsp_types::{
 };
 use tree_sitter::Tree;
 
+use crate::position::{Utf16Columns, utf16_len};
+
 /// Token types supported by this language server
 pub const TOKEN_TYPES: &[SemanticTokenType] = &[
     SemanticTokenType::NAMESPACE,
@@ -60,6 +62,7 @@ pub fn get_semantic_tokens(tree: &Tree, source: &str) -> Vec<SemanticToken> {
     collect_tokens(
         tree.root_node(),
         source,
+        &Utf16Columns::new(source),
         &mut tokens,
         &mut prev_line,
         &mut prev_start,
@@ -71,6 +74,7 @@ pub fn get_semantic_tokens(tree: &Tree, source: &str) -> Vec<SemanticToken> {
 fn collect_tokens(
     node: tree_sitter::Node,
     source: &str,
+    columns: &Utf16Columns,
     tokens: &mut Vec<SemanticToken>,
     prev_line: &mut u32,
     prev_start: &mut u32,
@@ -174,16 +178,15 @@ fn collect_tokens(
 
     // Add token if this node maps to a semantic token type
     if let Some(type_index) = token_type_index {
-        let start = node.start_position();
-        let end = node.end_position();
-        let line = start.row as u32;
-        let start_char = start.column as u32;
-        let length = if start.row == end.row {
-            (end.column - start.column) as u32
+        let range = columns.range(&node);
+        let line = range.start.line;
+        let start_char = range.start.character;
+        let length = if line == range.end.line {
+            range.end.character - start_char
         } else {
             // For multi-line tokens, just use the text length
             node.utf8_text(source.as_bytes())
-                .map(|s| s.len() as u32)
+                .map(utf16_len)
                 .unwrap_or(0)
         };
 
@@ -210,7 +213,7 @@ fn collect_tokens(
     // Recurse into children
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_tokens(child, source, tokens, prev_line, prev_start);
+        collect_tokens(child, source, columns, tokens, prev_line, prev_start);
     }
 }
 
